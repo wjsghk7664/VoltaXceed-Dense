@@ -1,16 +1,25 @@
 #pragma once
-// Internal bridge declaration for HybridDenseEngine's Multi-GPU (`W in {2, 4}`) Tensor-Parallel backend (`tp2_engine.cu`).
+// Multi-GPU (`W in {2, 4}`) Tensor-Parallel backend declarations and single-source collective
+// ring / bulk staging layout helpers (`src/dense/engine/tp2_engine.cu`).
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string>
 
-#include "engine/hybrid_engine.h"
+#include "engine/engine_backend.h"
 
 namespace axd::engine {
 
+enum class TpCommTransport : int {
+  NvLinkTorq = 0,     // Direct NVLink full-mesh thread-owned release-acquire TORQ / LL16 RS-AG
+  PcieP2pLl8 = 1,     // Direct PCIe P2P tear-free scalar-u64 LL8 / CTA-TORQ
+  HostMailboxLl8 = 2, // Mapped pinned host RAM mailbox LL8 / Cross-DMA / Token-Ring D2H
+};
+
 // Single-source TP=2/4 collective ring & bulk staging layout helpers.
 // Shared identically by CUDA kernel headers (`gpu_tp2_nvlink.cuh`), runtime allocation/recovery
-// (`tp2_engine.cu`, `dflash_drafter.cu`), and host regression tests (`test_axd_host.cpp`).
+// (`tp2_engine.cu`, `dflash_drafter.cu`), and host regression tests (`dense_hyper_w3_fixture.cpp`).
 inline constexpr int kTpCommSlots = 4;
 inline constexpr int kTpCommMaxLlRows = 32;
 inline constexpr int kTpCommMaxRowCtas = 16;
@@ -77,103 +86,21 @@ inline constexpr size_t tp_bulk_rx_buf_bytes(int bulk_tile_rows, int n_embd, boo
   return need;
 }
 
-struct HybridDenseEngine::Tp2Impl {
-  struct State;
-  std::unique_ptr<State> st;
+bool prepare_tp_p2p(std::span<const int> devices,
+                    plan::TpLinkMode link_mode = plan::TpLinkMode::Auto,
+                    TpCommTransport* out_transport = nullptr);
 
-  Tp2Impl(const ref::RawDenseWeights& weights,
-          const plan::SplitPlan& split_plan,
-          const EngineConfig& cfg);
-  ~Tp2Impl();
+bool prepare_tp2_p2p(int dev0,
+                     int dev1,
+                     plan::TpLinkMode link_mode = plan::TpLinkMode::Auto);
 
-  void reset_kv();
-  void reset_all_kv();
-  void reset_kv_slot(int slot_id);
-  void truncate_kv(int new_seq_len);
-  void truncate_kv_slot(int slot_id, int new_seq_len);
-  bool can_reuse_kv_prefix(int prefix_len) const;
-  bool can_reuse_kv_prefix_slot(int slot_id, int prefix_len) const;
-  int device_id() const;
-  int peer_device_id() const;
-  int tp_device(int rank) const;
-  int tp_world() const;
-  bool p2p_active() const;
-  TpCommTransport tp_transport() const;
-  DualRankExecutor* executor() const;
-  int max_slots() const;
-  int seq_len() const;
-  int seq_len_slot(int slot_id) const;
-  bool uses_int8_kv() const;
-  int kv_format() const;
-  KvPoolStats kv_pool_stats() const;
-  int kv_pool_available_blocks() const;
-  int kv_pool_additional_blocks_needed(int slot_id, int start_pos, int count) const;
-  const model::DenseModelSpec& spec() const;
-  const plan::SplitPlan& split_plan() const;
-  const EngineStats& stats() const;
+bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
+                     const plan::SplitPlan& split_plan,
+                     const EngineConfig& cfg,
+                     std::string* why_not = nullptr);
 
-  int32_t prefill(std::span<const int32_t> prompt_tokens,
-                  float* last_logits_out,
-                  std::span<const MultimodalEmbedSpan> mm_spans,
-                  std::span<const uint64_t> block_mm_tags = {});
-
-  int32_t prefill_slot(int slot_id,
-                       std::span<const int32_t> prompt_tokens,
-                       float* last_logits_out,
-                       std::span<const MultimodalEmbedSpan> mm_spans,
-                       std::span<const uint64_t> block_mm_tags);
-
-  int32_t prefill_slot_chunk(int slot_id,
-                             std::span<const int32_t> chunk_tokens,
-                             bool compute_last_logits,
-                             float* last_logits_out,
-                             std::span<const MultimodalEmbedSpan> mm_spans,
-                             std::span<const uint64_t> block_mm_tags);
-
-  int try_attach_shared_prefix_slot(int slot_id,
-                                    std::span<const int32_t> prompt_ids,
-                                    std::span<const uint64_t> block_mm_tags,
-                                    int swa_donor_slot,
-                                    int swa_donor_match_len);
-
-  std::vector<float> extract_embeddings(std::span<const int32_t> tokens,
-                                        bool mean_pool,
-                                        bool l2_normalize,
-                                        int slot_id);
-
-  int32_t decode_one(int32_t token_id, float* logits_out);
-
-  void decode_batch(std::span<const BatchDecodeItem> items,
-                    int32_t* argmax_out,
-                    float* logits_out);
-
-  void evaluate_batch_spec(std::span<const BatchSpecItem> items,
-                           int32_t* argmax_out,
-                           float* logits_out,
-                           Top20Row* top20_out,
-                           bool capture_taps);
-
-  void commit_batch_spec(std::span<const BatchSpecCommit> commits);
-
-  void evaluate_tree(const TreeWindow& tree,
-                     int32_t* argmax_per_node,
-                     float* logits_out,
-                     Top20Row* top20_out);
-
-  void commit_tree_path(std::span<const int32_t> accepted_nodes);
-
-  void configure_target_taps(std::span<const int32_t> layer_ids,
-                             PrefillTapCallback on_prefill_chunk);
-
-  void configure_target_taps_multi_slot(std::span<const int32_t> layer_ids,
-                                        MultiSlotPrefillTapCallback on_slot_prefill_chunk);
-
-  const uint16_t* tap_buffer_bf16() const;
-  const uint16_t* tap_buffer_bf16_rank(int rank) const;
-  int tap_concat_dim() const;
-  SharedHeadView shared_output_head() const;
-  SharedHeadView shared_output_head_shard(int rank) const;
-  void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
-};
+std::unique_ptr<EngineBackend> make_gguf_tp_engine_backend(const ref::RawDenseWeights& weights,
+                                                           const plan::SplitPlan& split_plan,
+                                                           const EngineConfig& cfg);
 
 }  // namespace axd::engine

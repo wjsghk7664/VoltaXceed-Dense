@@ -13,6 +13,16 @@
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/Tests-15%2F15%20Host%20%7C%201--GPU%20%C2%B7%20TP%3D2%2F4%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`VoltaXceed-Dense` · `vxd` (+ unified `vx` alias))** — NVIDIA Volta (`sm_70`: 1× / 2× / 4× Tesla V100 16/32 GB, Titan V) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - **CUDAXceed v1.0.0 SSOT**에서 MoE 데드웨이트 없이 경량 독립 추출(`170` 파일, 독립 `CMakeLists.txt` v1.0.0 + 통합 GitHub Actions CI + `audit_ptxas_spills.py` zero-spill 게이트)했습니다.
+> - 기존 Volta `sm_70` 핵심 강점(**TP=2/TP=4 Extreme Collectives** `NVLink LL16 RS-AG`, `PCIe CTA-TORQ`, `Cross-DMA`, `Token-Ring D2H`, 단일 슬랩 `DeviceArena`, 무손실 DFlash `T>0`, `lora_adapter`, PR #8 CUDA Graph 호환 **Split-K Flash-Decoding** `VXD_DECODE_SPLIT`/`CX_DECODE_SPLIT`)을 100% 보존했습니다.
+> - 생태계 통합 Dense v1.0.0 업그레이드(**Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, **Hyper-W3** 정책, 통합 `vx::KvInvalidatedError`, 과도한 PR #7 CRDT 초안을 대체하는 깔끔한 3개국어 WebUI `~97.8 KB`)를 반영했습니다.
+> - Linux GCC 13.3 `-Werror` **4/4 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed-Dense (`vxd`)**는 **1× / 2× / 4× NVIDIA Tesla V100 (`sm_70`, 16 GB / 32 GB)** 환경의 **NVLink, PCIe P2P(`PIX`), 비-P2P PCIe(`NODE`/Host)** 전 토폴로지(`TP=1/2/4`)를 지원하는 네이티브 C++20/CUDA 추론·연속 배칭 서빙 엔진입니다.
 
 - **30B~70B Dense LLM & VLM 풀 스택**: **30B~70B급 Dense LLM/VLM**(**`4× V100-16GB`에서 Llama-3.3-70B `VTQ_T4` `33.89 GiB` 100% 풀-VRAM** 포함), **`DFlash` / `Companion` 투기 디코딩**, **50레이어 비전**, **다중요청 연속 배칭**, **Paged KV 프리픽스 공유**, **4-bit FWHT KV**를 통합 구동합니다.

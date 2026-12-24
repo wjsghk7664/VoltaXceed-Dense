@@ -62,62 +62,70 @@ struct DFlashProposal {
   float probs[kMaxDraft] = {};
 
   // Per-position Rank-2 backup fork + up to 2-step trilinear-conditioned continuations
+  // plus Rank-3 (`alt2`) & Rank-4 (`alt3`) multi-branch candidates for wide `M = 32` SpecTree verification!
   int32_t alt_tok[kMaxDraft] = {};
   float alt_prob[kMaxDraft] = {};
   int32_t alt_cont1[kMaxDraft] = {};
   float alt_cont1_prob[kMaxDraft] = {};
   int32_t alt_cont2[kMaxDraft] = {};
   float alt_cont2_prob[kMaxDraft] = {};
+  int32_t alt2_tok[kMaxDraft] = {};
+  float alt2_prob[kMaxDraft] = {};
+  int32_t alt2_cont1[12] = {};
+  float alt2_cont1_prob[12] = {};
+  int32_t alt3_tok[kMaxDraft] = {};
+  float alt3_prob[kMaxDraft] = {};
 
-  // Full Selector-ranked Root (`pos = 0`) Top-16, Step-1 (`pos = 1`) Top-8 & Step-2 (`pos = 2`) Top-4 candidates
-  // plus depth-2 trilinear continuations for Root Rank-3..6 (zero-cost Volta `m8` / `m16` Prose tile packing!).
+  // Full Selector-ranked Root (`pos = 0`) Top-16, Step-1 (`pos = 1`) Top-8, Step-2 (`pos = 2`) Top-6 &
+  // Step-3 (`pos = 3`) Top-4 candidates plus depth-2/3 trilinear continuations (wide `M = 32` SpecTree packing!).
   static constexpr int kRootTopK = 16;
   static constexpr int kStep1TopK = 8;
-  static constexpr int kStep2TopK = 4;
+  static constexpr int kStep2TopK = 6;
+  static constexpr int kStep3TopK = 4;
   int32_t root_rank_tok[kRootTopK] = {};
   float root_rank_prob[kRootTopK] = {};
-  int32_t root_rank_cont1[8] = {};
-  float root_rank_cont1_prob[8] = {};
+  int32_t root_rank_cont1[12] = {};
+  float root_rank_cont1_prob[12] = {};
+  int32_t root_rank_cont2[8] = {};
+  float root_rank_cont2_prob[8] = {};
   int32_t step1_rank_tok[kStep1TopK] = {};
   float step1_rank_prob[kStep1TopK] = {};
+  int32_t step1_rank_cont1[kStep1TopK] = {};
+  float step1_rank_cont1_prob[kStep1TopK] = {};
   int32_t step2_rank_tok[kStep2TopK] = {};
   float step2_rank_prob[kStep2TopK] = {};
+  int32_t step2_rank_cont1[kStep2TopK] = {};
+  float step2_rank_cont1_prob[kStep2TopK] = {};
+  int32_t step3_rank_tok[kStep3TopK] = {};
+  float step3_rank_prob[kStep3TopK] = {};
 };
 
 struct BatchTapIngestItem {
-  int32_t slot_id = 0;  // DFlash KV slot in [0, max_slots())
-  int32_t tap_row = 0;  // Source row index inside target engine's d_tap_bf16
-  int32_t pos = 0;      // Sequence position to write into DFlash KV
+  int slot_id = 0;
+  int start_pos = 0;
+  std::vector<int32_t> row_indices;  // Global row indices inside target `d_tap_bf16`
 };
 
-struct BatchDraftItem {
-  int32_t slot_id = 0;      // DFlash KV slot in [0, max_slots())
-  int32_t root_token = 0;   // Root accepted token at position committed_len_slot(slot_id)
-  int32_t verify_size = 2;  // Total block length in [2, block_size()] (drafts verify_size - 1 tokens)
+struct BatchDraftRequest {
+  int slot_id = 0;
+  int32_t root_token = 0;
+  int verify_size = 16;   // 2..block_size
   float temperature = 0.0f;
   uint64_t rng_seed = 0;
+  int max_draft_out = 0;  // 0 = verify_size - 1
 };
 
-// Single-source TP=2/4 DFlash sharding eligibility check (pure host-safe, shared by planner/CLI/runtime/tests).
-inline bool can_shard_dflash_spec_tp(const DFlashSpec& s, int tp_world) noexcept {
-  if (tp_world != 2 && tp_world != 4) return false;
-  if (s.n_layer <= 0 || s.n_layer > 511) return false;
-  if (s.n_embd <= 0 || (s.n_embd % 128) != 0) return false;
-  if (s.n_head < tp_world || (s.n_head % tp_world) != 0) return false;
-  if (s.n_head_kv < tp_world || (s.n_head_kv % tp_world) != 0) return false;
-  if (((s.n_head / tp_world) * s.head_dim) % 128 != 0) return false;
-  if (s.n_ff < tp_world * 128 || (s.n_ff % 128) != 0) return false;
-  if (s.concat_tap_dim() < tp_world * 128 || (s.concat_tap_dim() % 128) != 0) return false;
-  return true;
-}
+struct BatchDraftResult {
+  int n_draft = 0;
+  int32_t tokens[DFlashProposal::kMaxDraft] = {};
+  // Populated when temperature > 0 and has_candidate_selector(): [n_draft * selector_top_k]
+  std::vector<int32_t> sparse_cand_ids;
+  std::vector<float> sparse_cand_probs;
+  DFlashProposal proposal{};  // Populated when want_proposals == true
+};
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
-bool is_dflash_tp1_forced();
-bool can_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world);
-bool should_shard_dflash_tp(const vx::gguf::ModelFiles& mf, int tp_world, bool tp_p2p_active);
-bool can_shard_dflash_tp2(const vx::gguf::ModelFiles& mf);
-uint64_t estimate_dflash_kv_per_slot_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1);
-uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int tp_world = 1, int max_slots = 1);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, int max_slots = 1);
 
 class DFlashDrafter {
  public:
@@ -131,41 +139,59 @@ class DFlashDrafter {
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
 
   const DFlashSpec& spec() const;
-  int tp_world() const;
-  int max_slots() const;
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
-  bool has_sparse_proposal() const;
+  bool supports_sparse_proposal() const;
   int proposal_top_k() const;
   int committed_len() const;
-  int committed_len_slot(int slot_id) const;
+  int max_slots() const;
+  int slot_committed_len(int slot_id) const;
+  int kv_ring_cap() const;
+  int effective_sliding_window() const;
   double total_draft_ms() const;
   double last_propose_ms() const;
   uint64_t draft_calls() const;
+  uint64_t reset_generation() const;
+
+  // Eagerly pre-captures CUDA Graph buckets `{4, 5, 8, 16}` matching AdaptiveDraftKController.
+  void warmup_eager_draft_graphs(int32_t root_token = 0);
 
   void reset_kv();
-  void reset_kv_slot(int slot_id);
-  void reset_all_kv();
   void truncate_kv(int new_len);
-  void truncate_kv_slot(int slot_id, int new_len);
-  bool can_reuse_kv_prefix(int prefix_len) const;
-  void copy_kv_prefix_slot(int dst_slot, int src_slot, int num_tokens);
+  bool can_reuse_kv_prefix(int prefix_len, int first_draft_pos = -1) const;
+  bool all_layers_swa() const;
+  int swa_tail_keep_tokens() const;
+  void reset_slot_kv(int slot_id);
+  void truncate_slot_kv(int slot_id, int new_len);
+  bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len, int first_draft_pos = -1) const;
+  bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens, int first_draft_pos = -1);
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
-  void ingest_contiguous_taps_slot(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
+  void ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
 
   void ingest_indexed_taps(const uint16_t* d_taps_bf16,
                            std::span<const int32_t> row_indices,
                            int start_pos,
                            bool sync_after = true);
 
-  // Ingests up to `kMaxSpecWindow` (32) verified target taps spanning multiple concurrent slots in ONE GPU/TP=2 pass.
-  void ingest_batch_taps(const uint16_t* d_taps_bf16,
-                         std::span<const BatchTapIngestItem> items,
-                         bool sync_after = true);
+  void ingest_batch_indexed_taps(const uint16_t* d_taps_bf16,
+                                 std::span<const BatchTapIngestItem> items,
+                                 bool sync_after = true);
 
-  void sync_stream();
+  void sync_stream() const;
+
+  // Device pointer to `[n_draft, n_vocab]` raw draft logits from the most recent `propose_block()` call,
+  // plus owning CUDA device ordinal, enabling zero-D2H GPU SpecInfer verification (`T > 0`).
+  const float* device_logits() const;
+  int device_ordinal() const;
+
+  // Exact GPU-side categorical sampling on resident `d_logits[row_offset .. row_offset + n_rows)` (`~60 B` D2H!).
+  void sample_draft_rows_gpu(int row_offset, int n_rows, float temperature,
+                             const double* u_rands,
+                             int32_t* out_toks, float* out_probs,
+                             float* out_row_max, double* out_row_Z,
+                             const uint64_t* const* row_masks = nullptr, int mask_words = 0);
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs
@@ -182,20 +208,43 @@ class DFlashDrafter {
                      DFlashProposal* proposal_out = nullptr,
                      int max_draft_out = 0);
 
-  // Multi-Slot Batched DFlash-2 Proposal (`sum(verify_size) <= kMaxSpecWindow = 32`):
-  // Runs ALL concurrent slots in ONE single 5-layer CUDA-Graphed DFlash-2 forward pass + grid-B parallel selector!
-  // Writes concatenated drafted tokens (`sum(verify_size - 1)`) to `draft_tokens_out`, and optional
-  // `[sum(verify_size - 1), selector_top_k]` candidate IDs / softmax probs for lossless T > 0 verification.
-  void propose_batch(std::span<const BatchDraftItem> reqs,
-                     int32_t* draft_tokens_out,
-                     int32_t* sparse_cand_ids_out = nullptr,
-                     float* sparse_cand_probs_out = nullptr);
+  // 2-Step Semi-Autoregressive Block-Diffusion Continuation (`M = 32` single-read Target verification!):
+  // Conditions `[root_token, prefix_draft_tokens...]` (`1 + P` concrete embeddings, clean prefix mask) followed by
+  // `tail_draft_count` (`<= 15`) masked positions (`q_len <= 31`), evaluating `LMHead + TopK + Selector` only on the tail!
+  void propose_chained_continuation(int32_t root_token,
+                                    std::span<const int32_t> prefix_draft_tokens,
+                                    int tail_draft_count,
+                                    int32_t* tail_tokens_out,
+                                    DFlashProposal* tail_proposal_out);
+
+  // Multi-Slot Batched DFlash-2 proposal: runs all active slots in ONE batched 5-layer diffusion pass
+  // + Shared LM Head + parallel `<<<C, 512>>>` CandidateSelector!
+  void propose_batch(std::span<const BatchDraftRequest> reqs,
+                     std::vector<BatchDraftResult>& outs,
+                     bool want_proposals = false);
 
  private:
+  struct SingleRankTag {};
+  DFlashDrafter(SingleRankTag,
+                const vx::gguf::ModelFiles& mf,
+                engine::HybridDenseEngine& target,
+                int device,
+                int tp_rank,
+                int max_context,
+                int max_slots);
+
+  void ingest_batch_indexed_taps_single(const uint16_t* d_taps_bf16,
+                                        std::span<const BatchTapIngestItem> items,
+                                        bool sync_after);
+  void propose_batch_single(std::span<const BatchDraftRequest> reqs,
+                            std::vector<BatchDraftResult>& outs,
+                            bool want_proposals,
+                            bool record_stats);
+
   struct Impl;
-  struct Tp2Impl;
   std::unique_ptr<Impl> impl_;
-  std::unique_ptr<Tp2Impl> tp2_impl_;
+  std::unique_ptr<DFlashDrafter> peer_r1_;
+  int total_max_slots_ = 1;
 };
 
 }  // namespace axd::spec

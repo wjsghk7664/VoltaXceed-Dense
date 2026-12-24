@@ -13,6 +13,16 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-15%2F15%20Host%20%7C%201--GPU%20%C2%B7%20TP%3D2%2F4%20kcheck-059669.svg" alt="Tests" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`VoltaXceed-Dense` · `vxd` (+ unified `vx` alias))** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Volta (`sm_70`: 1× / 2× / 4× Tesla V100 16/32 GB, Titan V).
+> - Lean standalone export from **CUDAXceed v1.0.0 SSOT** (`170` total files, **zero MoE dead weight**, standalone `CMakeLists.txt` v1.0.0 + unified GitHub Actions CI + `audit_ptxas_spills.py` zero-spill gate).
+> - Preserves all Volta `sm_70` strengths (**TP=2/TP=4 Extreme Collectives** `NVLink LL16 RS-AG`, `PCIe CTA-TORQ`, `Cross-DMA`, `Token-Ring D2H`, single-slab `DeviceArena`, lossless DFlash `T>0`, `lora_adapter`, PR #8 CUDA-Graph-safe **Split-K Flash-Decoding** `VXD_DECODE_SPLIT`/`CX_DECODE_SPLIT`).
+> - Absorbs cross-repo Dense v1.0.0 upgrades (**Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, **Hyper-W3** policies, unified `vx::KvInvalidatedError`, clean fail-closed 3-language WebUI `~97.8 KB` replacing the over-engineered PR #7 CRDT draft).
+> - Verified on Linux GCC 13.3 `-Werror` (**4/4 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed-Dense (`vxd`)** is a native C++20/CUDA inference and continuous-batching serving engine for **1× / 2× / 4× NVIDIA Tesla V100 (`sm_70`, 16 GB / 32 GB)** across **NVLink, PCIe P2P (`PIX`), and non-P2P PCIe (`NODE`/Host)** topologies (`TP=1/2/4`).
 
 - **30B–70B Dense LLM & VLM Stack**: Runs **30B–70B-class Dense LLMs/VLMs** (including **Llama-3.3-70B `VTQ_T4` `33.89 GiB` 100% Full-VRAM on `4× V100-16GB`**), **`DFlash` / `Companion` Speculative Decoding**, **50-layer Vision**, **Paged KV Prefix Sharing**, and **4-bit FWHT KV**.

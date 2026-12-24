@@ -13,6 +13,16 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-15%2F15%20Host%20%7C%201--GPU%20%C2%B7%20TP%3D2%2F4%20kcheck-059669.svg" alt="测试验证" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 生态统一收敛（`VoltaXceed-Dense` · `vxd` (+ unified `vx` alias)）** — 面向 NVIDIA Volta（`sm_70`: 1× / 2× / 4× Tesla V100 16/32 GB、Titan V） 由 `CUDAXceed v1.0.0` SSOT 同步生成。
+> - 由 **CUDAXceed v1.0.0 SSOT** 精简独立导出（共 `170` 个文件，**零 MoE 冗余**，独立 `CMakeLists.txt` v1.0.0 + 统一 GitHub Actions CI + `audit_ptxas_spills.py` 零溢出检查）。
+> - 完整保留 Volta `sm_70` 核心特性（**TP=2/TP=4 Extreme Collectives**、单块 `DeviceArena`、无损 DFlash `T>0`、`lora_adapter` 以及 PR #8 CUDA Graph 兼容 **Split-K Flash-Decoding** `VXD_DECODE_SPLIT`/`CX_DECODE_SPLIT`）。
+> - 合入全生态 Dense v1.0.0 升级（**Pipeline Parallelism `pp_engine.cu`**、`kv_page_pool`、`gguf_writer`、**Hyper-W3** 策略、统一 `vx::KvInvalidatedError` 与轻量三语 WebUI `~97.8 KB`，裁剪了 PR #7 冗余的 WebUI CRDT 代码）。
+> - 已通过 Linux GCC 13.3 `-Werror` **4/4 CTest PASS**（0 警告）；正式打标发布 `v1.0.0` 前将完成低显存/高显存 Vast.ai 实机基准测试。
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **VoltaXceed-Dense (`vxd`)** 是一款原生 C++20/CUDA 推理与连续批处理服务引擎，专为 **1× / 2× / 4× NVIDIA Tesla V100（`sm_70`，16 GB / 32 GB）**打造，全面支持 **NVLink、PCIe P2P（`PIX`）及非 P2P PCIe（`NODE`/Host）**拓扑（`TP=1/2/4`）。
 
 - **30B–70B Dense LLM 与 VLM 全栈**：运行 **30B–70B 级 Dense LLM/VLM**（包括在 **`4× V100-16GB`** 上 **`100%` 全显存运行 Llama-3.3-70B `VTQ_T4` `33.89 GiB`**），集成 **`DFlash` / `Companion` 投机解码**、**50 层视觉编码器**、**分页 KV 前缀共享**以及 **4-bit FWHT KV**。

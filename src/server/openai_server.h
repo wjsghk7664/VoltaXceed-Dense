@@ -1,13 +1,15 @@
 #pragma once
-// Zero-dependency OpenAI-Compatible Local HTTP/1.1 + SSE Inference Server for VoltaXceed-Dense (`vxd serve`).
+// Zero-dependency OpenAI-Compatible Local HTTP/1.1 + SSE Inference Server for AmpereXceed-Dense (`axd serve`).
 //
 // Features:
 //   - Endpoints:
 //       * `GET /`                    : Built-in zero-dependency Dark-Mode Browser Chat Playground (live SSE + telemetry)
-//       * `GET /health`, `HEAD /health` : Health & engine status JSON
-//       * `GET /v1/models`, `GET /v1/models/{id}` : OpenAI-compatible model listing & lookup
-//       * `POST /v1/chat/completions`, `POST /chat/completions` : Non-streaming & SSE streaming, Vision, Tools (ATEM), JSON Schema
-//       * `POST /v1/completions`, `POST /completions` : Legacy OpenAI text completions (streaming & non-streaming)
+//       * `GET|HEAD /health`         : Health & engine status JSON
+//       * `GET /v1/models`           : OpenAI-compatible model listing
+//       * `GET /v1/models/{id}`      : OpenAI-compatible single model metadata
+//       * `POST /v1/chat/completions`: Non-streaming & SSE streaming, Tool Calling (`tools` / `tool_choice`),
+//                                      Multi-segment Reasoning separation, Vision (`image_url`), Structured Outputs
+//       * `POST /v1/completions`     : Classic OpenAI text completions (non-streaming & SSE streaming)
 //       * `OPTIONS *`                : CORS preflight (`204 No Content`)
 //   - Multi-Turn Zero-Reprefill KV Prefix Cache Reuse:
 //       * Computes Longest-Common-Prefix (`LCP`) against the synchronized target + DFlash KV cache state,
@@ -15,18 +17,17 @@
 //   - OpenAI Structured Outputs (`response_format`):
 //       * Compiles `response_format.json_schema.schema` (or `json_object`) into `axd::spec::JsonSchemaGrammar`
 //         for 100% lossless speculative Byte-Trie constrained decoding.
-//   - Multi-family Chat Templates (`MuseGlimmer` 1.5 multi-segment + ATEM tool calling, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`).
+//   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
+//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <span>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,7 @@
 
 #if defined(AXD_HAVE_CUDA)
 #include "engine/hybrid_engine.h"
-#include "plan/dense_planner.h"
+#include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #include "vision/vision_encoder.h"
@@ -83,231 +84,199 @@ struct JsonValue {
 
 inline constexpr std::string_view kImagePlaceholderSentinel = "\x1F<VXD_IMG>\x1F";
 
-struct ToolCall {
-  std::string id;
-  std::string name;
-  std::string arguments;  // Canonical JSON object string
-};
-
 struct ToolDef {
   std::string name;
   std::string description;
-  std::string parameters_json;  // JSON Schema object string
-  bool strict = false;          // OpenAI Structured Tool Calling (`function.strict: true`)
+  JsonValue parameters;         // JSON Schema object for function parameters
+  std::string namespace_name;   // Optional namespace grouping
+  bool defer_loading = false;
 };
 
 enum class ToolChoiceMode : uint8_t {
   Auto = 0,
   None = 1,
   Required = 2,
-  Specific = 3,
+  Named = 3,
 };
 
-struct ToolCallPolicy {
-  ToolChoiceMode mode = ToolChoiceMode::Auto;
-  std::string forced_name;
-  std::vector<std::string> allowed_names;
-
-  bool allows_any_tool() const { return mode != ToolChoiceMode::None && !allowed_names.empty(); }
-  bool requires_tool_call() const {
-    return mode == ToolChoiceMode::Required || mode == ToolChoiceMode::Specific;
-  }
-  bool is_tool_allowed(std::string_view name) const;
+struct ToolCall {
+  std::string id;
+  std::string name;
+  std::string arguments;  // Compact JSON object string per OpenAI specification
 };
-
-bool parse_tool_choice_policy(const JsonValue* tool_choice_val,
-                              const std::vector<ToolDef>& tools,
-                              ToolCallPolicy& out,
-                              std::string& err_out);
-
-bool validate_tool_choice_runtime_support(model::Family family,
-                                          const ToolCallPolicy& policy,
-                                          bool has_response_format,
-                                          std::string& err_out);
 
 struct ChatMessage {
   std::string role;
   std::string content;
   std::string reasoning_content;
+  std::string name;                  // Optional tool/participant name (used by `role: "tool"`)
+  std::string tool_call_id;          // Tool call ID correlating `role: "tool"` with prior assistant `tool_calls`
+  std::vector<ToolCall> tool_calls;  // Assistant-emitted tool invocations
   std::vector<std::string> images;
-  std::vector<ToolCall> tool_calls = {};
-  std::string tool_call_id = {};
-  std::string name = {};
 };
 
-// Automatic reasoning router for `MuseGlimmer` (`--reasoning-effort auto`):
-// Only disables thinking automatically when `has_json_schema == true` (preserving model reasoning on code/debugging/prose).
+struct ChatFormatOptions {
+  bool enable_thinking = false;
+  std::string reasoning_effort;       // `"auto"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`
+  std::vector<ToolDef> tools;
+  ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+  std::string forced_tool_name;       // Used when `tool_choice == ToolChoiceMode::Named`
+  bool parallel_tool_calls = true;
+  std::string response_schema_json;   // Non-empty for `response_format.type == "json_schema"`
+  model::ChatTemplateKind template_hint = model::ChatTemplateKind::Auto;
+};
+
+enum class MuseInitialChannel : uint8_t {
+  Header = 0,  // Prompt ended with `<|start|>assistant` (model emits ` to=<recipient><|message|>`)
+  Self = 1,    // Prompt ended with `<|start|>assistant to=self<|message|>`
+  User = 2,    // Prompt ended with `<|start|>assistant to=user<|message|>`
+  Tool = 3,    // Prompt ended with `<|start|>assistant to=<tool><|message|>`
+};
+
+// Automatic domain router for `MuseGlimmer` (`--reasoning-effort auto`):
+// Returns `false` (`to=user` direct output) for strict JSON Schema, raw/code-only/no-preamble format requests,
+// and structured enumerations; returns `true` (`to=self` official reasoning) for prose, explanations, and Q&A.
 bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
                                    bool has_json_schema = false);
 
-// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`).
-// For `MuseGlimmer`, `reasoning_effort` accepts `"auto"`, `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (0 / direct `to=user`).
-// For `Qwen`, pass `arch_str` (e.g. `"qwen3"` vs `"qwen2"`) so `<think>\n\n</think>\n\n` is only emitted for Qwen3 thinking-capable architectures.
+// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+std::string format_chat_messages(model::Family family,
+                                 const std::vector<ChatMessage>& messages,
+                                 const ChatFormatOptions& opts,
+                                 MuseInitialChannel* out_muse_channel = nullptr);
+
+// Convenience overload preserving the 4-argument call signature.
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  bool enable_thinking = false,
-                                 std::string_view reasoning_effort = "",
-                                 const std::vector<ToolDef>& tools = {},
-                                 std::string_view tool_choice = "auto",
-                                 bool force_direct_user_prefill = false,
-                                 std::string_view arch_str = "");
+                                 std::string_view reasoning_effort = "");
 
-// Injection-safe chat message tokenizer: encodes control framing with `parse_special = true` and untrusted
-// message bodies with `parse_special = false` (preventing special-token & image-sentinel forgery across all families).
-std::vector<int32_t> encode_chat_messages(const tok::Tokenizer& tok,
-                                          model::Family family,
-                                          const std::vector<ChatMessage>& messages,
-                                          bool enable_thinking = false,
-                                          std::string_view reasoning_effort = "",
-                                          const std::vector<ToolDef>& tools = {},
-                                          std::string_view tool_choice = "auto",
-                                          bool force_direct_user_prefill = false,
-                                          std::string_view arch_str = "");
+// Parses Muse-Glimmer 1.5 `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
+// blocks into OpenAI-compatible `ToolCall` structs with JSON-Schema-aware parameter type coercion.
+std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
+                                                const std::vector<ToolDef>& tools = {},
+                                                std::string_view fallback_tool_name = "");
 
-// Parses Muse-Glimmer 1.5 ATEM `<atem:function_calls><atem:invoke name="..."><atem:parameter ...>` blocks
-// (and raw JSON object fallback under `to=<tool_name>`) into OpenAI `ToolCall` records.
-// Only confirmed closed tags (or explicit self-closing `/>`) are accepted; when `policy != nullptr`,
-// only tool calls allowed by `policy` are returned.
-std::vector<ToolCall> parse_atem_function_calls(std::string_view body,
-                                                std::string_view default_recipient,
-                                                uint64_t& call_seq,
-                                                const std::vector<ToolDef>* tools = nullptr,
-                                                const ToolCallPolicy* policy = nullptr);
+// Builds a JSON Schema string constraining forced tool arguments:
+//   - `ToolChoiceMode::Named`: returns the forced tool's parameter JSON Schema object.
+//   - `ToolChoiceMode::Required`: returns a `oneOf` JSON Schema over all declared `{name, arguments}` tool objects.
+// Returns empty string when unconstrained (`Auto`/`None` or empty `tools`).
+std::string build_constrained_tool_schema(const std::vector<ToolDef>& tools,
+                                          ToolChoiceMode choice,
+                                          std::string_view forced_tool_name = "");
 
-// Stateful Multi-Segment Muse-Glimmer 1.5 Recipient & ATEM Tool Call Stream Parser.
-// Reusable across both HTTP/SSE (`OpenAIServer`) and CLI (`vxd run`).
-// Re-arms on every `<|eom|>` and `<|start|>`, strips `assistant to=<recipient>` headers 100%,
-// routes `to=self` -> `reasoning_content`, `to=user`/`to=commentary` -> `content`,
-// and `to=<tool_name>` -> parsed OpenAI `tool_calls`.
-class MuseStreamParser {
+// Parses generic/non-Muse tool calls (`<tool_call>{...}</tool_call>`, forced `Named` raw JSON arguments,
+// or forced `Required` `{"name": "...", "arguments": {...}}` objects).
+std::vector<ToolCall> parse_generic_tool_calls(std::string_view text,
+                                               const std::vector<ToolDef>& tools,
+                                               ToolChoiceMode choice,
+                                               std::string_view forced_tool_name = "");
+
+// Multi-segment streaming parser for Muse-Glimmer 1.5 (`<|start|>`, `<|eom|>`, `<|message|>`).
+// Re-arms cleanly on EVERY `<|eom|>` / `<|start|>` segment boundary so multiple `to=self` reasoning blocks
+// NEVER leak into `content` and every `to=<tool>` / `<atem:function_calls>` segment is parsed into `ToolCall`s.
+struct MuseParsedChunk {
+  std::string reasoning_delta;
+  std::string content_delta;
+  std::vector<ToolCall> tool_calls;
+};
+
+class MuseOutputStreamParser {
  public:
-  enum class State : uint8_t {
-    HeaderWaitStart = 0,
-    HeaderAccum = 1,
-    BodySelf = 2,
-    BodyUser = 3,
-    BodyCommentary = 4,
-    BodyTool = 5,
-  };
+  MuseOutputStreamParser(const tok::Tokenizer& tok,
+                         int32_t start_tok_id,
+                         int32_t eom_tok_id,
+                         int32_t msg_tok_id,
+                         MuseInitialChannel init_channel,
+                         std::string init_tool_name = "",
+                         std::vector<ToolDef> tools = {},
+                         bool tools_enabled = false,
+                         ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                         std::string forced_tool_name = "",
+                         bool parallel_tool_calls = true);
 
-  struct StepOutput {
-    std::string reasoning_delta;
-    std::string content_delta;
-    std::vector<ToolCall> completed_tool_calls;
-    bool is_content_token = false;
-    bool exited_self_segment = false;
-    bool hit_foreign_turn_header = false;
-    bool discarded_incomplete_tool_call = false;
-  };
-
-  explicit MuseStreamParser(const tok::Tokenizer& tok,
-                            State initial_state = State::HeaderAccum,
-                            int32_t start_tok_id = -1,
-                            int32_t message_tok_id = -1,
-                            int32_t eom_tok_id = -1,
-                            int32_t eot_tok_id = -1,
-                            const std::vector<ToolDef>* tools = nullptr,
-                            uint64_t initial_call_seq = 0,
-                            const ToolCallPolicy* policy = nullptr);
-
-  StepOutput push(int32_t tok_id);
-  StepOutput flush(bool truncated = false);
-
-  State state() const { return state_; }
-  const std::string& current_recipient() const { return current_recipient_; }
-  const std::string& tool_buf() const { return tool_buf_; }
+  void push_token(int32_t tok_id, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
 
  private:
-  void finish_current_body(StepOutput& out, bool final_flush, bool truncated = false);
-  bool transition_from_header(StepOutput& out);
+  enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool, Discard };
+
+  void flush_segment_body(MuseParsedChunk& out);
+  void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+  void apply_header(std::string_view hdr);
 
   const tok::Tokenizer& tok_;
-  State state_ = State::HeaderAccum;
+  tok::StreamDecoder dec_;
   int32_t start_tok_id_ = -1;
-  int32_t message_tok_id_ = -1;
   int32_t eom_tok_id_ = -1;
-  int32_t eot_tok_id_ = -1;
-  const std::vector<ToolDef>* tools_ = nullptr;
-  const ToolCallPolicy* policy_ = nullptr;
-  uint64_t call_seq_ = 0;
+  int32_t msg_tok_id_ = -1;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
 
-  tok::StreamDecoder header_dec_;
-  tok::StreamDecoder reasoning_dec_;
-  tok::StreamDecoder content_dec_;
-  tok::StreamDecoder tool_dec_;
-
+  Mode mode_ = Mode::Header;
   std::string header_buf_;
-  std::string current_recipient_;
-  std::string tool_buf_;
+  std::string tool_name_;
+  std::string tool_body_;
+  std::string atem_hold_;
+  bool in_inline_atem_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+  bool has_emitted_content_ = false;
+  bool content_seg_started_ = false;
 };
 
-// HTTP security, URI, prompt, and sampling helpers (unit-testable without sockets or CUDA).
-struct ServerConfig {
-  std::string host = "127.0.0.1";
-  uint16_t port = 8080;
-  std::string model_id = "voltaxceed-dense";
-  int default_spec_window = 16;
-  int batch_spec_m_cap = 32;
-  bool enable_batched_spec = true;
-  int max_context = 4096;
-  int chunked_prefill_size = 512;
-  float default_relax_r = 0.0f;
-  float default_relax_r_prose = 0.0f;
-  std::string api_key;
-  bool allow_local_images = false;
-  bool allow_remote_images = false;
-  int max_connections = 64;
+// Resolves effective chat template kind from model family + optional jinja-detected hint.
+model::ChatTemplateKind resolve_chat_template(model::Family family,
+                                              model::ChatTemplateKind hint = model::ChatTemplateKind::Auto);
+
+// Collects model-appropriate extra EOS/turn-stop token IDs (never registering intra-turn segment tokens like `<|eom|>`).
+std::vector<int32_t> collect_model_extra_eos(const model::DenseModelSpec& spec, const tok::Tokenizer& tok);
+
+struct ThinkSpecialIds {
+  int32_t think_open = -1;
+  int32_t think_close = -1;
+  int32_t thought_open = -1;
+  int32_t thought_close = -1;
+
+  static ThinkSpecialIds resolve(const tok::Tokenizer& tok) {
+    ThinkSpecialIds ids;
+    ids.think_open = tok.find_token_id("<think>");
+    ids.think_close = tok.find_token_id("</think>");
+    ids.thought_open = tok.find_token_id("<thought>");
+    ids.thought_close = tok.find_token_id("</thought>");
+    return ids;
+  }
 };
 
-struct CompletionsPromptItem {
-  bool is_tokens = false;
-  std::string text;
-  std::vector<int32_t> tokens;
-};
+// Streaming `<think>...</think>` and `<thought>...</thought>` tag separator for Qwen3 / DeepSeek-R1 / EXAONE-Deep / Phi-4.
+// Holds back only the shortest trailing partial-tag suffix (<= 9 bytes) so tags split across tokens never leak,
+// AND intercepts special/control `<think>` / `</think>` token IDs before `StreamDecoder(skip_special=true)` strips them.
+class ThinkTagStreamParser {
+ public:
+  explicit ThinkTagStreamParser(bool start_inside_think = false);
 
-struct TokenLogprobEntry {
-  int32_t token_id = 0;
-  std::string token;
-  float logprob = 0.0f;
-  std::vector<std::pair<std::string, float>> top_logprobs;
-  int text_offset = 0;
-};
+  void push(std::string_view chunk, std::string& reasoning_out, std::string& content_out);
+  void push_token(int32_t tok_id, const ThinkSpecialIds& ids, tok::StreamDecoder& dec,
+                  std::string& reasoning_out, std::string& content_out);
+  void finish(std::string& reasoning_out, std::string& content_out);
 
-struct ParsedSamplingParams {
-  float temperature = 0.0f;
-  float top_p = 1.0f;
-  int top_k = 0;
-  float min_p = 0.0f;
-  float repetition_penalty = 1.0f;
-  float presence_penalty = 0.0f;
-  float frequency_penalty = 0.0f;
-  std::vector<std::pair<int32_t, float>> logit_bias;
-  int max_tokens = 512;
-  bool has_seed = false;
-  uint64_t seed = 42;
-};
+ private:
+  void append_content(std::string_view sv, std::string& content_out);
+  void append_reasoning(std::string_view sv, std::string& reasoning_out);
 
-bool is_auth_exempt_endpoint(std::string_view method, std::string_view path);
-bool verify_bearer_auth(std::string_view api_key,
-                        std::string_view method,
-                        std::string_view path,
-                        std::string_view authorization_header);
-std::string resolve_cors_origin(std::string_view req_origin, bool has_api_key);
-bool parse_strict_content_length(std::string_view sv, size_t max_bytes, size_t& out_len, bool& out_too_large);
-bool should_http_keep_alive(std::string_view http_version, std::string_view connection_hdr);
-std::string base64_encode(std::span<const uint8_t> data);
-bool percent_decode_uri_segment(std::string_view raw, std::string& decoded_out);
-bool parse_completions_prompt(const JsonValue& body, std::string& prompt_out, std::string& err_out);
-bool parse_completions_prompts(const JsonValue& body,
-                               int vocab_size,
-                               std::vector<CompletionsPromptItem>& out,
-                               std::string& err_out);
-bool parse_sampling_params_from_json(const JsonValue& body,
-                                     int max_context,
-                                     int vocab_size,
-                                     ParsedSamplingParams& out,
-                                     std::string& err_out);
-std::string_view playground_html_view();
+  bool in_think_ = false;
+  std::string close_tag_ = "</think>";
+  std::string pending_;
+  bool strip_post_think_nl_ = false;
+  bool strip_open_think_nl_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
 
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
@@ -330,65 +299,25 @@ class StopSequenceFilter {
   bool hit_ = false;
 };
 
-// Coordinates UTF-8 StreamDecoder buffering, StopSequenceFilter holdback, and TokenLogprobEntry emission
-// across Completions, Muse Chat, and standard Chat so SSE chunks and non-streaming JSON never emit
-// logprobs for stop-trimmed text or drop logprobs for multi-byte UTF-8 / held-back tokens.
-class ContentStopLogprobFilter {
- public:
-  explicit ContentStopLogprobFilter(std::vector<std::string> stops, int initial_text_offset = 0);
-
-  void push_token_logprob(const TokenLogprobEntry& lp);
-  bool push_decoded(std::string_view decoded_chunk,
-                    std::string& emit_out,
-                    std::vector<TokenLogprobEntry>& released_lps_out);
-  void flush(std::string_view decoder_tail,
-             std::string& emit_out,
-             std::vector<TokenLogprobEntry>& released_lps_out);
-
-  bool hit_stop() const { return stop_filter_.hit_stop(); }
-
- private:
-  struct HeldLogprob {
-    size_t start_byte = 0;
-    size_t end_byte = 0;
-    TokenLogprobEntry lp;
-  };
-
-  void commit_decoded_lps(size_t seg_start, size_t seg_end);
-  void release_confirmed_lps(std::vector<TokenLogprobEntry>& released_lps_out);
-
-  StopSequenceFilter stop_filter_;
-  int initial_text_offset_ = 0;
-  size_t decoded_bytes_total_ = 0;
-  size_t emitted_bytes_total_ = 0;
-  std::vector<TokenLogprobEntry> utf8_pending_lps_;
-  std::deque<HeldLogprob> stop_pending_lps_;
+struct ModelCatalogInfo {
+  std::string id;
+  std::string path;
+  std::string drafter_path;
+  std::string vision_path;
+  uint64_t size_bytes = 0;
+  std::string quantization;
+  std::string family;
+  int n_layer = 0;
+  int n_embd = 0;
+  int context_length = 0;
+  bool loaded = false;
 };
 
-// Exact worst-case remaining physical KV pages needed by a request from `cur_seq_len` through
-// completion (`prompt_len + max_tokens`), including +1 Copy-on-Write slack when mid-page.
-inline int compute_remaining_kv_blocks_needed(int cur_seq_len,
-                                              int prompt_len,
-                                              int max_tokens,
-                                              int page_size = 16) {
-  const int ps = (page_size > 0) ? page_size : 16;
-  const int cur = (cur_seq_len > 0) ? cur_seq_len : 0;
-  const int cur_blks = (cur + ps - 1) / ps;
-  const int target_len = (prompt_len > 0 ? prompt_len : 0) + (max_tokens > 0 ? max_tokens : 0);
-  const int final_tokens = (target_len > cur) ? target_len : cur;
-  const int final_blks = (final_tokens + ps - 1) / ps;
-  const int cow_slack = (cur > 0 && (cur % ps) != 0) ? 1 : 0;
-  const int growth = (final_blks > cur_blks) ? (final_blks - cur_blks) : 0;
-  return growth + cow_slack;
-}
-
-inline bool can_admit_with_kv_reservation(int available_blocks,
-                                          int active_reserved_blocks,
-                                          int candidate_needed_blocks) {
-  return available_blocks >= active_reserved_blocks + candidate_needed_blocks;
-}
-
 #if defined(AXD_HAVE_CUDA)
+
+class ResponseStateStore;
+struct CanonicalChatRequest;
+struct CanonicalChatResult;
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
 // `[image_start_token_id, N_merged x image_token_id, image_end_token_id]` and emits matching `MultimodalEmbedSpan`s.
@@ -398,110 +327,200 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
                                 std::vector<int32_t>& expanded_ids_out,
                                 std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
 
+void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
+                                const std::vector<std::shared_ptr<const vision::VisionEncodeResult>>& encoded_images,
+                                const vision::VisionSpec& vspec,
+                                std::vector<int32_t>& expanded_ids_out,
+                                std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
+
+struct ServerConfig {
+  std::string host = "127.0.0.1";
+  uint16_t port = 8080;
+  std::string model_id = "cudaxceed-dense";
+  int default_spec_window = 16;
+  int max_context = 4096;
+  int prefill_chunk_size = engine::kPrefillChunkSize;
+  int default_max_tokens = 0;          // 0 = auto (min(4096, max_context/2))
+  float default_relax_r = 0.0f;        // Default 100% strict lossless serving
+  float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
+  std::string api_key;
+  std::string cors_origin = "*";       // Configurable CORS Access-Control-Allow-Origin (empty/none = omit)
+  bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
+  bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
+  bool router_mode = false;            // Multi-model --models-dir router mode (/v1/models/load & /unload)
+  int models_max = 1;
+
+  int resolve_default_max_tokens(int active_ctx) const {
+    if (default_max_tokens > 0) return std::min(default_max_tokens, std::max(64, active_ctx));
+    return std::clamp(active_ctx / 2, 256, 4096);
+  }
+};
+
+struct LoadedModelRuntime {
+  std::string model_id;
+  std::string model_path;
+  std::string quant_tag;
+  std::string family;
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int max_context = 4096;
+  int default_spec_window = 0;  // 0 = inherit ServerConfig::default_spec_window
+
+  // Owned engine objects (populated by async/router loaders).
+  // Declaration order ensures reverse destruction frees vision -> dflash -> companion -> target -> tokenizer cleanly!
+  std::unique_ptr<tok::Tokenizer> tokenizer;
+  std::unique_ptr<engine::HybridDenseEngine> target;
+  std::unique_ptr<engine::HybridDenseEngine> companion_drafter;
+  std::unique_ptr<spec::DFlashDrafter> dflash_drafter;
+  std::unique_ptr<vision::VisionEncoder> vision_encoder;
+
+  // Raw accessors (populated from owned unique_ptrs OR non-owning synchronous constructor)
+  engine::HybridDenseEngine* target_ptr = nullptr;
+  engine::HybridDenseEngine* companion_ptr = nullptr;
+  spec::DFlashDrafter* dflash_ptr = nullptr;
+  vision::VisionEncoder* vision_ptr = nullptr;
+  const tok::Tokenizer* tok_ptr = nullptr;
+
+  void sync_raw_ptrs() {
+    if (target) target_ptr = target.get();
+    if (companion_drafter) companion_ptr = companion_drafter.get();
+    if (dflash_drafter) dflash_ptr = dflash_drafter.get();
+    if (vision_encoder) vision_ptr = vision_encoder.get();
+    if (tokenizer) tok_ptr = tokenizer.get();
+  }
+};
+
+using RouterModelLoader =
+    std::function<std::unique_ptr<LoadedModelRuntime>(const std::string& model_id, std::string& err_out)>;
+
 class OpenAIServer {
  public:
+  // Classic synchronous constructor (backwards-compatible)
   OpenAIServer(engine::HybridDenseEngine& target,
                engine::HybridDenseEngine* companion_drafter,
                spec::DFlashDrafter* dflash_drafter,
                const tok::Tokenizer& tokenizer,
                ServerConfig cfg,
                vision::VisionEncoder* vision_encoder = nullptr);
+
+  // Async startup / Router Mode constructor (bind socket immediately, install runtime later)
+  explicit OpenAIServer(ServerConfig cfg);
   ~OpenAIServer();
 
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Binds listening TCP socket and serves HTTP/1.1 + SSE requests until `request_stop()` or process termination.
+  // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
+  bool bind_listening_socket();
+  void set_loading_state(bool loading, std::string pending_model = {}, std::string load_error = {});
+  // Runs initial startup loading serialized under `swap_mu_` so Router Mode requests never overlap GPU load.
+  bool load_initial_runtime(const std::string& model_id,
+                            std::function<std::unique_ptr<LoadedModelRuntime>()> loader,
+                            std::string& err_out);
+  void install_runtime(std::unique_ptr<LoadedModelRuntime> rt);
+  void unload_runtime();
+  void set_model_catalog(std::vector<ModelCatalogInfo> catalog);
+  void set_model_loader(RouterModelLoader loader);
+  std::string active_model_id() const;
+
+  // Binds listening TCP socket (if not already bound) and serves HTTP/1.1 Keep-Alive + SSE requests until stopped.
   void serve_forever();
-  // Async-signal-safe stop trigger (safe to invoke directly from SIGINT/SIGTERM handlers).
   void request_stop();
 
-  struct StreamSink;
-  struct BatchRequest;
-  struct EmbeddingRequest;
-
  private:
-  struct WorkerSlot {
-    std::thread th;
-    std::atomic<bool> done{false};
+  struct ActiveRuntime {
+    // Declared FIRST so `scheduler` is destroyed BEFORE `owned` engines/tokenizer!
+    std::unique_ptr<LoadedModelRuntime> owned;
+    std::unique_ptr<spec::ContinuousBatchScheduler> scheduler;
+    std::vector<int32_t> extra_eos_ids;
+    std::vector<int32_t> all_end_toks;
+    int32_t start_tok_id = -1;
+    int32_t thought_end_tok_id = -1;
+    int32_t content_start_tok_id = -1;
+    ThinkSpecialIds think_ids;
+    std::mutex trie_mu;
+    std::shared_ptr<const spec::VocabByteTrie> vocab_trie;
+    std::mutex vision_mu;
+    std::vector<uint64_t> cached_img_hashes;
+    std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results;
+
+    engine::HybridDenseEngine& target() const { return *owned->target_ptr; }
+    engine::HybridDenseEngine* companion() const { return owned->companion_ptr; }
+    spec::DFlashDrafter* dflash() const { return owned->dflash_ptr; }
+    vision::VisionEncoder* vision() const { return owned->vision_ptr; }
+    const tok::Tokenizer& tok() const { return *owned->tok_ptr; }
+    const std::string& model_id() const { return owned->model_id; }
+    int max_context() const { return owned->max_context; }
   };
 
-  void reap_finished_workers();
-  void join_all_workers();
-  void arm_multislot_taps();
-  void stop_scheduler();
-  void scheduler_loop();
-  bool is_stop_tok(int32_t tok_id) const;
-  std::shared_ptr<const spec::VocabByteTrie> get_or_build_vocab_trie();
+  std::unique_ptr<ActiveRuntime> build_active_runtime(std::unique_ptr<LoadedModelRuntime> rt);
+  bool catalog_contains(const std::string& model_id) const;
+  bool acquire_model_runtime(const std::string& requested_model,
+                             std::shared_lock<std::shared_mutex>& rlk_out,
+                             std::string& err_out,
+                             int& http_status_out);
+  std::string cors_headers_block() const;
+  bool send_http_response_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
+                               std::string_view content_type, std::string_view body,
+                               bool head_only, bool keep_alive) const;
+  bool send_json_error_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
+                            std::string_view message, bool keep_alive,
+                            std::string_view err_type = "invalid_request_error") const;
+
   void handle_client(uintptr_t sock_handle);
-  size_t compute_slot_prefix_lcp(int slot_id,
-                                 std::span<const int32_t> prompt_ids,
-                                 std::span<const uint64_t> req_img_hashes,
-                                 std::span<const engine::MultimodalEmbedSpan> mm_spans) const;
+  bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_text_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_anthropic_messages(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_anthropic_count_tokens(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_create(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_get(uintptr_t sock_handle, const std::string& resp_id, bool head_only, bool keep_alive);
+  bool handle_openai_responses_delete(uintptr_t sock_handle, const std::string& resp_id, bool keep_alive);
+  bool handle_ollama_chat(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_generate(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_show(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_models_load(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_models_unload(uintptr_t sock_handle, bool keep_alive);
+  bool handle_props(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_tokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_detokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_slots(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
 
-  struct SlotSnapshot {
-    int id = 0;
-    std::string state = "idle";  // "idle", "prefilling", "decoding", "solo"
-    uint64_t req_id = 0;
-    int seq_len = 0;
-    int n_decoded = 0;
-    int cached_tokens = 0;
-  };
-  struct SlotKvCache {
-    std::vector<int32_t> tokens;
-    std::vector<uint64_t> img_hashes;
-    std::vector<vision::VisionEncodeResult> img_results;
-    uint64_t last_used_seq = 0;
-  };
+  struct PreparedCanonicalPrompt;
+  bool prepare_canonical_prompt(ActiveRuntime& rt,
+                                const CanonicalChatRequest& creq,
+                                PreparedCanonicalPrompt& out,
+                                std::string& err_out);
 
-  engine::HybridDenseEngine& target_;
-  engine::HybridDenseEngine* companion_drafter_ = nullptr;
-  spec::DFlashDrafter* dflash_drafter_ = nullptr;
-  vision::VisionEncoder* vision_encoder_ = nullptr;
-  const tok::Tokenizer& tok_;
+  bool run_canonical_chat(ActiveRuntime& rt,
+                          uintptr_t sock_handle,
+                          const CanonicalChatRequest& creq,
+                          const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
+                          CanonicalChatResult& out_res,
+                          std::string& err_out,
+                          const std::function<bool(const ToolCall&)>& on_tool_call = {});
+
   ServerConfig cfg_;
+  mutable std::shared_mutex runtime_mu_;
+  std::unique_ptr<ActiveRuntime> active_rt_;
+  std::mutex swap_mu_;
+  RouterModelLoader model_loader_;
 
-  std::vector<int32_t> extra_eos_ids_;
-  std::vector<int32_t> all_end_toks_;
-  int32_t muse_start_tok_id_ = -1;     // `<|start|>` on Muse Glimmer
-  int32_t muse_eot_tok_id_ = -1;       // `<|eot|>` on Muse Glimmer
-  int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
-  int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  mutable std::mutex catalog_mu_;
+  std::vector<ModelCatalogInfo> catalog_;
+  std::atomic<bool> loading_{false};
+  std::string pending_model_;
+  std::string load_error_;
 
-  std::mutex vocab_trie_mu_;
-  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
-
-  // Owned exclusively by `scheduler_thread_` (no concurrent GPU access):
-  std::vector<SlotKvCache> slot_caches_;
-  bool slot0_drafters_synced_ = false;
-  bool multislot_taps_armed_ = false;
-
-  // Scheduler queue & live concurrency / Prometheus telemetry:
-  std::mutex sched_mu_;
-  std::condition_variable sched_cv_;
-  std::deque<std::shared_ptr<BatchRequest>> pending_queue_;
-  std::deque<std::shared_ptr<EmbeddingRequest>> pending_embed_queue_;
-  bool scheduler_stopped_ = false;
-  std::atomic<int> active_slot_count_{0};
-  std::atomic<int> pending_req_count_{0};
+  std::unique_ptr<ResponseStateStore> response_store_;
   std::atomic<uint64_t> req_seq_{0};
-  std::atomic<uint64_t> total_requests_{0};
-  std::atomic<uint64_t> completed_requests_{0};
-  std::atomic<uint64_t> failed_requests_{0};
-  std::atomic<uint64_t> total_prompt_tokens_{0};
-  std::atomic<uint64_t> total_cached_prompt_tokens_{0};
-  std::atomic<uint64_t> total_generated_tokens_{0};
-  std::thread scheduler_thread_;
-
-  // Thread-safe `/slots` & `/metrics` snapshot refreshed by `scheduler_thread_`:
-  mutable std::mutex slots_snap_mu_;
-  std::vector<SlotSnapshot> slots_snap_;
-  engine::KvPoolStats kv_pool_snap_;
-
-  std::mutex workers_mu_;
-  std::vector<std::unique_ptr<WorkerSlot>> workers_;
 
   std::atomic<bool> stop_requested_{false};
+  std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};
+  std::atomic<int> active_clients_{0};
+  std::mutex clients_mu_;
+  std::condition_variable clients_cv_;
 };
 
 #endif  // AXD_HAVE_CUDA
