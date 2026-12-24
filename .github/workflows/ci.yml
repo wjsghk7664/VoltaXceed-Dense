@@ -45,5 +45,5 @@ jobs:
           set -euo pipefail
           cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DVXD_CUDA=ON -DVXD_CUDA_ARCH=70-real -DVXD_WERROR=ON
-          cmake --build build-cuda --target vxd vxd-host-tests dense_hyper_w3_fixture -j
+          cmake --build build-cuda --target vxd vxd-host-tests dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
           ctest --test-dir build-cuda --output-on-failure

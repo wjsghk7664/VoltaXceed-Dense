@@ -3,11 +3,11 @@
 Universal Direct HuggingFace Safetensors -> Native Volta/Blackwell `VTQ 1.0` GGUF Multi-GPU Converter
 for VoltaXceed-Dense (`vxd`), AmpereXceed-Dense (`axd`), and BlackwellXceed-Dense (`bxd`).
 
-Supports Dense architectures with standard full/sliding attention:
+Supports ALL Dense architectures:
   - Google Gemma 4 Dense (`gemma-4-31B-it`, `gemma-4-12B-it` / `gemma4_unified`, uncensored/heretic/abliterated)
   - Google Gemma 2 / 3 Dense (auto-bakes zero-centered `+1.0` RMSNorm offset)
-  - Qwen 2.5 / 3 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated)
-  - Meta Llama 3 / 3.2 / 3.3 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
+  - Qwen 2.5 / 3 / 3.5 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated)
+  - Meta Llama 3 / 3.2 / 3.3 / 4 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
     with full Llama-3 smoothstep RoPE scaling metadata (`rope.scaling.type="llama3"`) & `rope.is_neox=1`
   - Mistral Dense & Meta Muse-Glimmer-1.5-30B
 
@@ -29,16 +29,14 @@ from convert_hf_gemma4_fitq import (  # noqa: E402
     GGML_F32,
     add_unit_offset_f32_bytes,
     align_up,
-    apply_col_scale_chunk_f32,
     bf16_bytes_to_f32_bytes,
     build_dense_model_kvs,
     build_tokenizer_kvs,
     detect_dense_arch,
     fp16_bytes_to_f32_bytes,
     load_safetensors_headers,
-    prepare_rmsnorm_fold,
     pwrite_all,
-    run_parallel_encode_pipeline,
+    run_reader_gpu_pipeline,
     write_kv,
     write_str,
 )
@@ -71,12 +69,8 @@ def main():
     ap.add_argument("out_gguf", help="Output VTQ GGUF path")
     ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so / vtq_encoder.dll")
     ap.add_argument("--attn-type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
-    ap.add_argument("--ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
-                    help="Common VTQ tier for both local and global FFNs (overridden by --local-ffn-type / --global-ffn-type)")
-    ap.add_argument("--local-ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
-                    help="Local/sliding-window FFN tier (defaults to --ffn-type or VTQ_T4)")
-    ap.add_argument("--global-ffn-type", default="", choices=[""] + list(VTQ_TYPES.keys()),
-                    help="Global/full-attention FFN tier (defaults to --ffn-type or VTQ_T4)")
+    ap.add_argument("--ffn-type", "--local-ffn-type", dest="ffn_type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
+    ap.add_argument("--global-ffn-type", default="", help="Optional separate VTQ tier for full_attention FFNs (defaults to --ffn-type)")
     ap.add_argument("--head-type", default="VTQ_T4", choices=list(VTQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate VTQ tier for token_embd (defaults to --head-type)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
@@ -88,8 +82,7 @@ def main():
     if not devices:
         devices = [0]
 
-    local_ffn_type = args.local_ffn_type or args.ffn_type or "VTQ_T4"
-    global_ffn_type = args.global_ffn_type or args.ffn_type or "VTQ_T4"
+    global_ffn_type = args.global_ffn_type if args.global_ffn_type else args.ffn_type
     embd_tier = args.embd_type if args.embd_type else args.head_type
     model_dir = Path(args.hf_dir)
     out_path = Path(args.out_gguf)
@@ -199,24 +192,14 @@ def main():
         lp = f"{prefix}layers.{l}."
         has_v = (lp + "self_attn.v_proj.weight") in tensors
         is_global = (not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types)
-        ffn_tier = global_ffn_type if is_global else local_ffn_type
+        ffn_tier = global_ffn_type if is_global else args.ffn_type
 
-        def req_tensor(hf_name: str, gguf_name: str, tier: str | None, centered_norm: bool = False):
-            if not add_file_tensor(hf_name, gguf_name, tier, centered_norm=centered_norm):
-                raise KeyError(
-                    f"Missing required tensor '{hf_name}' for layer {l} (arch={arch}); "
-                    "checkpoint layout is incompatible with VoltaXceed-Dense."
-                )
-
-        req_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
-        req_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
-        req_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
-        if has_v:
-            add_file_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
-        elif arch != "gemma4":
-            raise KeyError(f"Missing required tensor '{lp}self_attn.v_proj.weight' for layer {l} (arch={arch})")
+        add_file_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
+        add_file_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
+        add_file_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
+        add_file_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
         add_file_tensor(lp + "self_attn.gate_proj.weight", f"blk.{l}.attn_gate.weight", args.attn_type)
-        req_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
+        add_file_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
         add_file_tensor(lp + "self_attn.q_proj.bias", f"blk.{l}.attn_q.bias", None)
         add_file_tensor(lp + "self_attn.k_proj.bias", f"blk.{l}.attn_k.bias", None)
         add_file_tensor(lp + "self_attn.v_proj.bias", f"blk.{l}.attn_v.bias", None)
@@ -227,17 +210,15 @@ def main():
 
         if (lp + "pre_feedforward_layernorm.weight") in tensors:
             add_file_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.post_attention_norm.weight", None, centered_norm=centered_layer_norm)
-            req_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            add_file_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
         else:
-            req_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            add_file_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
 
         add_file_tensor(lp + "post_feedforward_layernorm.weight", f"blk.{l}.post_ffw_norm.weight", None, centered_norm=centered_layer_norm)
         add_file_tensor(lp + "layer_scalar", f"blk.{l}.layer_output_scale.weight", None)
-        req_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
-        req_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
-        req_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
-
-    prepare_rmsnorm_fold(tensors, plan, arch, centered_layer_norm)
+        add_file_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
+        add_file_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
+        add_file_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
 
     cur_off = 0
     for p in plan:
@@ -249,7 +230,7 @@ def main():
     print(
         f"[VTQ Plan] arch={arch} | {len(plan)} tensors -> {out_path} "
         f"(File ~{cur_off/(1024**3):.2f} GiB | VRAM weights ~{vram_bytes/(1024**3):.2f} GiB | "
-        f"Attn={args.attn_type}, LocFFN={local_ffn_type}, GlobFFN={global_ffn_type}, "
+        f"Attn={args.attn_type}, LocFFN={args.ffn_type}, GlobFFN={global_ffn_type}, "
         f"Head={args.head_type}, Embd={embd_tier} | GPUs={devices})",
         flush=True,
     )
@@ -305,13 +286,11 @@ def main():
                     dt = p["dtype"]
                     _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
                     total_blocks = p["n_elems"] // 128
-                    row_blocks = max(1, int(p["gguf_shape"][0]) // 128)
-                    chunk_cap = max(row_blocks, (MAX_BLOCKS_PER_CALL // row_blocks) * row_blocks)
                     elem_bytes = 2 if dt in ("BF16", "F16") else 4
                     done_blocks = 0
                     n_chunks = 0
                     while done_blocks < total_blocks:
-                        nb = min(chunk_cap, total_blocks - done_blocks)
+                        nb = min(MAX_BLOCKS_PER_CALL, total_blocks - done_blocks)
                         in_b = nb * 128 * elem_bytes
                         src_off = p["d0"] + done_blocks * 128 * elem_bytes
                         dst_off = base_dst + done_blocks * blk_bytes
@@ -328,9 +307,13 @@ def main():
                 flush=True,
             )
 
-            def encode_vtq_chunk(gpu_id: int, item, buf: bytearray, out_buf_cache: bytearray,
-                                 fd_w: int, wlock: threading.Lock, out_f):
-                _, _, _, dst_off, _, p, nb = item
+            progress_lock = threading.Lock()
+            state = {"done_src_bytes": 0, "done_tensors": done_init, "sqnr_sum": 0.0, "sqnr_cnt": 0}
+
+            def process_vtq_job(gpu_id: int, item, buf, worker_state):
+                spath_s, src_off, in_b, dst_off, idx, p, nb = item
+                sqnr_val = None
+
                 if p["dst_type"] == GGML_F32:
                     dt = p["dtype"]
                     if dt == "BF16":
@@ -343,53 +326,75 @@ def main():
                         raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
                     if p["centered_norm"]:
                         f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
-                    pwrite_all(fd_w, f32_bytes, dst_off, wlock, out_f)
-                    return None, out_buf_cache
-
-                dt = p["dtype"]
-                _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
-                out_len = nb * blk_bytes
-                if len(out_buf_cache) < out_len:
-                    out_buf_cache = bytearray(out_len)
-                last_sqnr = ctypes.c_double(0.0)
-                in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-                out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
-                fold_scale = p.get("fold_col_scale")
-                if fold_scale is not None:
-                    f32_arr = apply_col_scale_chunk_f32(buf, dt, int(p["gguf_shape"][0]), fold_scale)
-                    rc = enc_lib.vtq128_encode_f32(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(f32_arr.ctypes.data),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "BF16":
-                    rc = enc_lib.vtq128_encode_bf16(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "F16":
-                    rc = enc_lib.vtq128_encode_f16(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "F32":
-                    rc = enc_lib.vtq128_encode_f32(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
+                    pwrite_all(fd, f32_bytes, dst_off, write_lock, out)
                 else:
-                    raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
-                if rc != 0:
-                    raise RuntimeError(f"vtq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
-                pwrite_all(fd_w, memoryview(out_buf_cache)[:out_len], dst_off, wlock, out_f)
-                return last_sqnr.value, out_buf_cache
+                    dt = p["dtype"]
+                    _, blk_bytes = VTQ_TYPES[p["dst_type_name"]]
+                    out_len = nb * blk_bytes
+                    out_buf_cache = worker_state["out_buf_cache"]
+                    if len(out_buf_cache) < out_len:
+                        out_buf_cache = bytearray(out_len)
+                        worker_state["out_buf_cache"] = out_buf_cache
+                    last_sqnr = ctypes.c_double(0.0)
+                    in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                    out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
+                    if dt == "BF16":
+                        rc = enc_lib.vtq128_encode_bf16(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F16":
+                        rc = enc_lib.vtq128_encode_f16(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F32":
+                        rc = enc_lib.vtq128_encode_f32(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    else:
+                        raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
+                    if rc != 0:
+                        raise RuntimeError(f"vtq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
+                    pwrite_all(fd, memoryview(out_buf_cache)[:out_len], dst_off, write_lock, out)
+                    sqnr_val = last_sqnr.value
 
-            state = run_parallel_encode_pipeline(
-                jobs, devices, plan, done_init, tensor_rem_chunks, total_src_bytes,
-                fd, write_lock, out, t_start, encode_vtq_chunk, log_every=20,
+                with progress_lock:
+                    state["done_src_bytes"] += in_b
+                    if sqnr_val is not None:
+                        state["sqnr_sum"] += sqnr_val
+                        state["sqnr_cnt"] += 1
+                    tensor_rem_chunks[idx] -= 1
+                    if tensor_rem_chunks[idx] == 0:
+                        state["done_tensors"] += 1
+                        dt_n = state["done_tensors"]
+                        if sqnr_val is not None and (
+                            dt_n % 20 == 0
+                            or p["gguf_name"] in ("token_embd.weight", "output.weight")
+                            or dt_n == len(plan)
+                        ):
+                            el = max(0.001, time.time() - t_start)
+                            pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
+                            mbs = (state["done_src_bytes"] / 1e6) / el
+                            eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
+                            print(
+                                f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
+                                f"-> {p['dst_type_name']:<8s} (SQNR={sqnr_val:5.2f} dB | "
+                                f"{mbs:6.1f} MB/s | ETA={eta:4.0f}s)",
+                                flush=True,
+                            )
+
+            run_reader_gpu_pipeline(
+                jobs,
+                devices,
+                process_vtq_job,
+                max_queue_size=max(12, len(devices) * 3),
+                out_buf_bytes=MAX_BLOCKS_PER_CALL * 82,
             )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
-    except BaseException:
+    except Exception:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
