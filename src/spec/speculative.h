@@ -8,7 +8,6 @@
 //      and multi-branch Rank-2/Rank-3 trilinear-walked tree packing.
 //   2. Companion VRAM-Resident AR Draft Model (`HybridDenseEngine* companion_drafter`).
 //   3. Zero-VRAM Online Suffix / N-Gram Tree Drafter (`SuffixTreeDrafter`).
-#include <array>
 #include <cstdint>
 #include <functional>
 #include <random>
@@ -23,96 +22,17 @@
 
 namespace axd::spec {
 
-struct SamplingParams {
-  float temperature = 0.0f;
-  float top_p = 1.0f;               // Nucleus threshold in (0, 1]; 1.0 = disabled
-  int top_k = 0;                    // Top-K truncation; <= 0 = disabled
-  float min_p = 0.0f;               // Min-P relative threshold in [0, 1]; 0.0 = disabled
-  float repetition_penalty = 1.0f;  // Multiplicative penalty (> 1.0 penalizes seen tokens)
-  float presence_penalty = 0.0f;    // Additive penalty for tokens appearing >= 1 time in generated output
-  float frequency_penalty = 0.0f;   // Additive penalty proportional to generated occurrence count
-  std::vector<std::pair<int32_t, float>> logit_bias;  // Per-token additive logit bias
-
-  bool has_penalties_or_bias() const {
-    return repetition_penalty != 1.0f || presence_penalty != 0.0f ||
-           frequency_penalty != 0.0f || !logit_bias.empty();
-  }
-  bool has_prob_filters() const {
-    return (top_k > 0) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f && min_p <= 1.0f);
-  }
-};
-
-// Live EWMA hardware bucket latency estimator for `HybridDenseEngine::evaluate_tree`.
-struct TargetBucketEwma {
-  static constexpr int kNB = 4;
-  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16};
-  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<uint32_t, kNB> count = {0, 0, 0, 0};
-
-  static int bucket_idx(int rows);
-  double estimate_ms(int rows) const;
-  void observe(int rows, double ms);
-};
-
-TargetBucketEwma get_target_bucket_ewma(const void* key);
-void save_target_bucket_ewma(const void* key, const TargetBucketEwma& ewma);
-
-void apply_sampling_penalties_and_bias(float* logits,
-                                       int V,
-                                       const SamplingParams& sp,
-                                       std::span<const int32_t> history_tokens,
-                                       std::span<const int32_t> generated_tokens);
-
-void build_sampling_probs(const float* logits,
-                          int V,
-                          const SamplingParams& sp,
-                          std::vector<float>& probs_out);
-
-// Unified single-token logit sampler used by multi-request continuous batching (penalties + grammar + T=0/T>0).
-int32_t sample_token_from_logits(float* logits,
-                                 int V,
-                                 const SamplingParams& sp,
-                                 std::span<const int32_t> history_tokens,
-                                 std::span<const int32_t> generated_tokens,
-                                 const JsonSchemaGrammar* grammar,
-                                 const JsonGrammarState* g_state,
-                                 std::mt19937_64& rng,
-                                 std::vector<float>& probs_scratch);
-
-struct BatchSpecChainVerifyResult {
-  int accepted_count = 1;  // Number of chain inputs `chain[0 .. accepted_count - 1]` to commit to KV & DFlash
-  std::vector<int32_t> emitted_tokens;  // Newly accepted output tokens `[1 .. min(K, max_emit)]`
-  JsonGrammarState final_g_state{};
-  bool hit_stop = false;
-};
-
-// Lossless linear-chain speculative verifier shared by `vxd serve` and `vxd run --concurrency C`:
-//  - `T == 0.0` (no logits needed when no grammar/penalties): exact greedy AR equivalence via `argmax_rows`.
-//  - `T == 0.0` + grammar/penalties: exact masked greedy verification via `logits_rows`.
-//  - `T > 0.0`: exact SpecInfer rejection sampling (`KL == 0.0`) supporting both DFlash-2 sparse Top-K and Suffix point-mass drafts.
-BatchSpecChainVerifyResult verify_batch_spec_chain(
-    std::span<const int32_t> chain,
-    const int32_t* argmax_rows,
-    float* logits_rows,
-    int V,
-    const SamplingParams& sp,
-    std::span<const int32_t> history_tokens,
-    std::span<const int32_t> generated_tokens,
-    const JsonSchemaGrammar* grammar,
-    const JsonGrammarState* g_state,
-    const int32_t* sparse_ids,
-    const float* sparse_probs,
-    int sel_top_k,
-    int max_emit,
-    const std::function<bool(int32_t)>& is_stop_tok,
-    std::mt19937_64& rng,
-    std::vector<float>& probs_scratch);
-
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
   int draft_chain_len = 8;   // Depth when using a companion VRAM draft model
   float temperature = 0.0f;  // 0.0f = greedy; > 0.0f = lossless SpecInfer rejection sampling
+  float top_p = 1.0f;        // Nucleus sampling threshold in (0, 1]; 1.0 disables
+  int top_k = 0;             // Top-K cutoff (> 0 enables)
+  float min_p = 0.0f;        // Min-P relative probability cutoff in (0, 1)
+  float presence_penalty = 0.0f;    // OpenAI presence_penalty in [-2, 2]
+  float frequency_penalty = 0.0f;   // OpenAI frequency_penalty in [-2, 2]
+  float repetition_penalty = 1.0f;  // Standard repetition_penalty (> 1.0 penalizes seen tokens)
+  std::vector<std::pair<int32_t, float>> logit_bias;  // Additive logit bias per token ID
   uint64_t seed = 42;
   float relax_r = 0.0f;       // 0.0f = 100% strict lossless; > 0.0f (e.g. 0.30) = VoltaXceed quality-gated relaxed greedy
   float relax_r_prose = 0.0f; // Prose relaxed threshold (e.g. 0.10 when ProseState detects prose)
@@ -123,19 +43,7 @@ struct SpecConfig {
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
-  std::vector<uint64_t> block_mm_tags;                // Per-16-token-block multimodal hashes preventing cross-image KV aliasing
   std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
-  std::function<bool()> should_yield;          // Optional preemption check between speculative rounds (for multi-request batching handoff)
-  // Standard OpenAI / HF sampling parameters:
-  float top_p = 1.0f;
-  int top_k = 0;
-  float min_p = 0.0f;
-  float repetition_penalty = 1.0f;
-  float presence_penalty = 0.0f;
-  float frequency_penalty = 0.0f;
-  std::vector<std::pair<int32_t, float>> logit_bias;
-  // Tokens that mark reasoning/channel boundaries (resets ProseState so reasoning doesn't bleed into answer).
-  std::vector<int32_t> prose_reset_token_ids;
 };
 
 struct SpecResult {
@@ -152,12 +60,12 @@ struct SpecResult {
   int committed_kv_len = 0;
   bool hit_stop_token = false;
   bool stopped_by_callback = false;
-  bool yielded = false;
-  int32_t yield_next_token = -1;
-  JsonGrammarState yield_grammar_state{};
 
   double mean_tau() const { return rounds > 0 ? (static_cast<double>(total_accepted) / rounds) : 1.0; }
-  double tok_per_sec() const { return gen_ms > 0.0 ? (tokens.size() * 1000.0 / gen_ms) : 0.0; }
+  double tok_per_sec() const {
+    if (gen_ms <= 0.0 || tokens.size() <= 1) return 0.0;
+    return static_cast<double>(tokens.size() - 1) * 1000.0 / gen_ms;
+  }
 };
 
 class SuffixTreeDrafter {
@@ -203,43 +111,75 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   std::mt19937_64& rng,
                                   std::vector<int32_t>& accepted_nodes,
                                   int32_t& bonus_tok,
-                                  const SamplingParams* sampling = nullptr);
+                                  float top_p = 1.0f,
+                                  int top_k = 0,
+                                  float min_p = 0.0f);
 
-// Returns true when DFlash sparse proposals MUST preserve the entire valid stochastic primary chain
-// without probability-dependent EV truncation/pruning (`T > 0` lossless guarantee or explicit `VXD_DFLASH_FULL_CHAIN=1`).
-inline bool dflash_requires_unpruned_chain(bool greedy, bool force_full_chain) {
-  return force_full_chain || !greedy;
-}
+// Zero-copy GPU SpecInfer Theorem 3.1 multi-branch tree verifier (`top_p >= 1.0 && top_k <= 0`).
+// Guarantees exact target distribution (`KL == 0.0`) using device-resident target logits (`~384 B` D2H).
+void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+                                      const engine::TreeWindow& tree,
+                                      int V,
+                                      float temperature,
+                                      float min_p,
+                                      const int32_t* node_stoch_step,
+                                      const int32_t* sparse_ids,
+                                      const float* sparse_probs,
+                                      int sel_top_k,
+                                      int early_reject_leaf_node,
+                                      int early_reject_step,
+                                      int max_accept_draft,
+                                      const JsonSchemaGrammar* grammar,
+                                      const std::vector<JsonGrammarState>* node_states,
+                                      const std::function<bool(int32_t)>& is_stop_tok,
+                                      std::mt19937_64& rng,
+                                      std::vector<float>& single_row_logits,
+                                      std::vector<float>& p_fallback,
+                                      std::vector<int32_t>& accepted_nodes,
+                                      int32_t& bonus_tok);
 
-// Appends the full unpruned DFlash primary chain into `tree` (used for ALL `T > 0` DFlash v1 & DFlash-2 rounds
-// and whenever `VXD_DFLASH_FULL_CHAIN=1`), keeping every stochastic candidate up to `cand_toks.size()` independent of
-// sampled token probabilities so SpecInfer rejection sampling preserves the exact target distribution (`KL == 0.0`).
-void append_unpruned_dflash_chain(std::span<const int32_t> cand_toks,
-                                  std::span<const int32_t> cand_stoch,
-                                  bool greedy,
-                                  int grammar_blocked_step,
-                                  engine::TreeWindow& tree,
-                                  std::vector<int32_t>& node_stoch_step,
-                                  int& out_primary_chain_len,
-                                  int& out_early_reject_leaf,
-                                  int& out_early_reject_step,
-                                  const JsonGrammarState* g_chain = nullptr,
-                                  std::vector<JsonGrammarState>* node_states = nullptr);
+class TokenRecyclingCache;
 
-struct CompanionKvSyncPlan {
-  int kv_match_prefix = 0;           // Accepted prefix already written into Companion KV from `drafter_base_seq`
-  int accepted_primary_drafts = 0;   // Contiguous primary-chain drafts accepted (for unbiased EMA updates)
-  std::vector<int32_t> tail_tokens;  // Remaining accepted tokens to append so Companion KV == Target KV exactly
+struct DFlashTreeBuildInput {
+  int32_t cur_tok = 0;
+  int32_t prev_root_tok = -1;
+  int win_budget = 16;
+  bool greedy = true;
+  bool force_full_chain = false;
+  bool prose_now = false;
+  bool is_target_offloading = false;
+  float eff_relax_r = 0.0f;
+  bool gram_jump_on = true;
+  bool dflash_suffix_on = false;
+  const JsonSchemaGrammar* grammar = nullptr;
+  JsonGrammarState g_state = {};
+  const int32_t* df_sparse_ids = nullptr;
+  int sel_top_k = 0;
+  const SuffixTreeDrafter* suffix_drafter = nullptr;
+  TokenRecyclingCache* recycling = nullptr;
+  double dms = 1.0;
+  double ema_pred_p0 = 0.78;
+  double ema_true_hit0 = 0.78;
+  int cal_obs = 0;
+  // Optional full pairwise-selector candidates for `DDTree` + `DForkTree` (COLM 2026 / arXiv:2611.12356).
+  // Completely deterministic (independent of target RNG) so valid & 100% lossless at BOTH `T=0.0` and `T>0`!
+  const DFlashDdTreeCandidates* ddtree = nullptr;
+  float temperature = 0.0f;
 };
 
-// Reconciles Companion drafter KV cache against Target's committed `accepted_nodes`.
-// Because `K` Companion `decode_one()` calls write `[root, d[1], ..., d[K-1]]` (never `d[K]`), full acceptance
-// (`accepted_nodes.size() == K + 1`) requires truncating to `kv_match_prefix == K` and appending `tail_tokens = {d[K]}`.
-CompanionKvSyncPlan plan_companion_kv_sync(const engine::TreeWindow& tree,
-                                           std::span<const int32_t> accepted_nodes,
-                                           std::span<const int32_t> companion_kv_written_tokens,
-                                           int primary_chain_len,
-                                           bool companion_ran);
+// Builds the verification tree from a `DFlashProposal` (`DFlash-1` or `DFlash-2`).
+// At `T > 0` (`!in.greedy`), strictly preserves the full unpruned stochastic chain (`in.force_full_chain || !in.greedy`)
+// so sample-dependent EV pruning / branch competition can never bias SpecInfer rejection sampling.
+void build_dflash_verification_tree(const DFlashProposal& df_prop,
+                                    const DFlashTreeBuildInput& in,
+                                    const std::function<bool(int32_t)>& is_stop_tok,
+                                    const std::function<double(int)>& estimate_verify_ms,
+                                    engine::TreeWindow& tree_out,
+                                    std::vector<JsonGrammarState>& node_states_out,
+                                    std::vector<int32_t>& node_stoch_step_out,
+                                    int& primary_chain_len_out,
+                                    int& early_reject_leaf_out,
+                                    int& early_reject_step_out);
 
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,

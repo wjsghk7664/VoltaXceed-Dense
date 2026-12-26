@@ -3,11 +3,11 @@
 Universal Direct HuggingFace Safetensors -> FITQ-128 GGUF Multi-GPU Converter
 for AmpereXceed-Dense / VoltaXceed-Dense / BlackwellXceed-Dense.
 
-Supports Dense architectures with standard full/sliding attention:
+Supports ALL Dense architectures:
   - Google Gemma 4 Dense (`Gemma4ForConditionalGeneration` / `gemma4_unified`: 31B, 12B, E4B, E2B)
   - Google Gemma 2 / 3 Dense (auto-bakes zero-centered `+1.0` RMSNorm offset)
-  - Qwen 2.5 / 3 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated/heretic)
-  - Meta Llama 3 / 3.2 / 3.3 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
+  - Qwen 2.5 / 3 / 3.5 Dense (`Qwen/Qwen3-32B`, `Qwen/Qwen3-0.6B`, abliterated/heretic)
+  - Meta Llama 3 / 3.2 / 3.3 / 4 Dense (`Llama-3.3-70B-Instruct`, `Llama-3.2-1B-Instruct`, abliterated)
     with full Llama-3 smoothstep RoPE scaling metadata (`rope.scaling.type="llama3"`) & `rope.is_neox=1`
   - Mistral / Ministral Dense & Meta Muse-Glimmer-1.5-30B
   - Mixed-Tier Sensitivity-Aware FITQ-128 (`--attn-type FITQ_T4 --local-ffn-type FITQ_T3P5 --global-ffn-type FITQ_T4`)
@@ -16,6 +16,7 @@ Supports Dense architectures with standard full/sliding attention:
 import argparse
 import ctypes
 import json
+import math
 import os
 import queue
 import struct
@@ -197,19 +198,6 @@ def load_safetensors_headers(model_dir: Path):
 
 def detect_dense_arch(cfg_raw: dict, tcfg: dict) -> str:
     raw_mt = str(cfg_raw.get("model_type", tcfg.get("model_type", ""))).lower()
-    t_mt = str(tcfg.get("model_type", "")).lower()
-    ltypes = tcfg.get("layer_types") or cfg_raw.get("layer_types") or []
-    if (
-        "qwen3_5" in raw_mt
-        or "qwen3.5" in raw_mt
-        or "qwen3_5" in t_mt
-        or "qwen3.5" in t_mt
-        or any(str(lt).lower() == "linear_attention" for lt in ltypes)
-    ):
-        raise ValueError(
-            f"Unsupported hybrid linear_attention architecture ({raw_mt or t_mt}); "
-            "only standard full/sliding attention dense architectures are supported."
-        )
     if "muse_glimmer" in raw_mt or "muse-glimmer" in raw_mt:
         return "muse_glimmer"
     if "gemma4" in raw_mt:
@@ -225,159 +213,6 @@ def detect_dense_arch(cfg_raw: dict, tcfg: dict) -> str:
     if "mistral" in raw_mt or "ministral" in raw_mt:
         return "mistral"
     return "llama"
-
-
-def run_parallel_encode_pipeline(
-    jobs: list,
-    devices: list[int],
-    plan: list[dict],
-    done_init: int,
-    tensor_rem_chunks: dict[int, int],
-    total_src_bytes: int,
-    fd: int,
-    write_lock: threading.Lock,
-    out,
-    t_start: float,
-    encode_chunk_fn,
-    log_every: int = 25,
-) -> dict:
-    """Deadlock-free bounded reader + multi-GPU encoder pipeline shared by FITQ and VTQ converters."""
-    ready_q = queue.Queue(maxsize=max(12, len(devices) * 4))
-    abort_ev = threading.Event()
-    reader_done_ev = threading.Event()
-    err_lock = threading.Lock()
-    first_error: list[BaseException | None] = [None]
-    progress_lock = threading.Lock()
-    state = {"done_src_bytes": 0, "done_tensors": done_init, "sqnr_sum": 0.0, "sqnr_cnt": 0}
-
-    def drain_queue_nowait():
-        while True:
-            try:
-                ready_q.get_nowait()
-            except queue.Empty:
-                break
-
-    def record_error(ex: BaseException):
-        with err_lock:
-            if first_error[0] is None:
-                first_error[0] = ex
-        abort_ev.set()
-        drain_queue_nowait()
-
-    def reader_worker():
-        local_files = {}
-        local_pos = {}
-        try:
-            for item in jobs:
-                if abort_ev.is_set():
-                    break
-                spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                f = local_files.get(spath_s)
-                if f is None:
-                    f = open(spath_s, "rb", buffering=32 * 1024 * 1024)
-                    local_files[spath_s] = f
-                    local_pos[spath_s] = 0
-                if local_pos[spath_s] != src_off:
-                    f.seek(src_off)
-                    local_pos[spath_s] = src_off
-                buf = bytearray(in_b)
-                mv = memoryview(buf)
-                got = 0
-                while got < in_b:
-                    n = f.readinto(mv[got:])
-                    if not n:
-                        raise IOError(f"Short read on {p['hf_name']} at {src_off + got}")
-                    got += n
-                local_pos[spath_s] += in_b
-                while not abort_ev.is_set():
-                    try:
-                        ready_q.put((item, buf), timeout=0.05)
-                        break
-                    except queue.Full:
-                        continue
-        except BaseException as ex:
-            record_error(ex)
-        finally:
-            for f in local_files.values():
-                try:
-                    f.close()
-                except OSError:
-                    pass
-            reader_done_ev.set()
-
-    def gpu_worker(gpu_id: int):
-        try:
-            out_buf_cache = bytearray(16384 * 82)
-            while True:
-                if abort_ev.is_set():
-                    break
-                try:
-                    entry = ready_q.get(timeout=0.05)
-                except queue.Empty:
-                    if reader_done_ev.is_set():
-                        try:
-                            entry = ready_q.get_nowait()
-                        except queue.Empty:
-                            break
-                    else:
-                        continue
-                if abort_ev.is_set():
-                    break
-                item, buf = entry
-                spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                sqnr_val, out_buf_cache = encode_chunk_fn(
-                    gpu_id, item, buf, out_buf_cache, fd, write_lock, out
-                )
-                with progress_lock:
-                    state["done_src_bytes"] += in_b
-                    if sqnr_val is not None:
-                        state["sqnr_sum"] += sqnr_val
-                        state["sqnr_cnt"] += 1
-                    tensor_rem_chunks[idx] -= 1
-                    if tensor_rem_chunks[idx] == 0:
-                        state["done_tensors"] += 1
-                        dt_n = state["done_tensors"]
-                        if sqnr_val is not None and (
-                            dt_n % log_every == 0
-                            or p["gguf_name"] in ("token_embd.weight", "output.weight")
-                            or dt_n == len(plan)
-                        ):
-                            el = max(0.001, time.time() - t_start)
-                            pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
-                            mbs = (state["done_src_bytes"] / 1e6) / el
-                            eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
-                            print(
-                                f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
-                                f"-> {p['dst_type_name']:<9s} (SQNR={sqnr_val:5.2f} dB | "
-                                f"{mbs:5.1f} MB/s | ETA={eta:4.0f}s)",
-                                flush=True,
-                            )
-        except BaseException as ex:
-            record_error(ex)
-
-    rth = threading.Thread(target=reader_worker, daemon=True)
-    gths = [threading.Thread(target=gpu_worker, args=(gid,), daemon=True) for gid in devices]
-    rth.start()
-    for t in gths:
-        t.start()
-    rth.join()
-    for t in gths:
-        t.join()
-
-    if first_error[0] is not None:
-        raise first_error[0]
-    incomplete = [
-        (idx, rem, plan[idx]["gguf_name"])
-        for idx, rem in tensor_rem_chunks.items()
-        if rem != 0
-    ]
-    if incomplete or state["done_src_bytes"] != total_src_bytes or state["done_tensors"] != len(plan):
-        raise RuntimeError(
-            f"Encode pipeline exited incomplete: {len(incomplete)} unfinished tensor(s) "
-            f"(first={incomplete[:3]}), done_tensors={state['done_tensors']}/{len(plan)}, "
-            f"done_src_bytes={state['done_src_bytes']}/{total_src_bytes}"
-        )
-    return state
 
 
 def _extract_tok_id(val, default: int) -> int:
@@ -496,6 +331,13 @@ def build_tokenizer_kvs(model_dir: Path, tcfg: dict, arch: str, cfg_raw: dict | 
     ]
     if merges:
         kvs.append(kv_arr_str("tokenizer.ggml.merges", merges))
+    chat_tmpl = tok_cfg.get("chat_template")
+    if not isinstance(chat_tmpl, str) or not chat_tmpl.strip():
+        jinja_path = model_dir / "chat_template.jinja"
+        if jinja_path.exists():
+            chat_tmpl = jinja_path.read_text(encoding="utf-8")
+    if isinstance(chat_tmpl, str) and chat_tmpl.strip():
+        kvs.append(kv_str("tokenizer.chat_template", chat_tmpl))
     print(
         f"[Tokenizer] Ready: model={ggml_tok_model}, vocab={len(tokens)}, merges={len(merges)}, "
         f"bos={bos_id} (add_bos={add_bos}), eos={eos_id}",
@@ -534,12 +376,19 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         rope_local = float(tcfg.get("rope_local_base_freq", rope_global))
         rope_prop = 1.0
 
-    # Detect Llama-3 smoothstep RoPE scaling from either `rope_scaling` or `rope_parameters`
+    # Detect Llama-3 / YaRN / Linear RoPE scaling from `rope_scaling` or `rope_parameters`
     rs_src = None
-    for cand in (rope_scaling, rope_params):
-        if isinstance(cand, dict) and str(cand.get("rope_type", cand.get("type", ""))).lower() == "llama3":
-            rs_src = cand
-            break
+    rs_type = ""
+    rs_cands = [rope_scaling, rope_params]
+    if isinstance(rope_params, dict) and isinstance(rope_params.get("full_attention"), dict):
+        rs_cands.append(rope_params["full_attention"])
+    for cand in rs_cands:
+        if isinstance(cand, dict):
+            rt = str(cand.get("rope_type", cand.get("type", ""))).lower()
+            if rt in ("llama3", "yarn", "linear"):
+                rs_src = cand
+                rs_type = rt
+                break
 
     kvs = [
         kv_str("general.architecture", arch),
@@ -587,6 +436,10 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
             kvs.append(kv_f32(f"{arch}.rope.proportion", rope_prop))
         if arch == "gemma4":
             kvs.append(kv_f32(f"{arch}.attention.scale", 1.0))
+        else:
+            qpas = tcfg.get("query_pre_attn_scalar")
+            if qpas is not None and float(qpas) > 0.0:
+                kvs.append(kv_f32(f"{arch}.attention.query_pre_attn_scalar", float(qpas)))
 
     if softcap > 0.0:
         kvs.append(kv_f32(f"{arch}.final_logit_softcapping", softcap))
@@ -594,111 +447,203 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         kvs.append(kv_f32(f"{arch}.attn_logit_softcapping", attn_softcap))
 
     if rs_src is not None:
-        kvs.extend([
-            kv_str(f"{arch}.rope.scaling.type", "llama3"),
-            kv_f32(f"{arch}.rope.scaling.factor", float(rs_src.get("factor", 8.0))),
-            kv_f32(f"{arch}.rope.scaling.low_freq_factor", float(rs_src.get("low_freq_factor", 1.0))),
-            kv_f32(f"{arch}.rope.scaling.high_freq_factor", float(rs_src.get("high_freq_factor", 4.0))),
-            kv_u32(f"{arch}.rope.scaling.original_context_length", int(rs_src.get("original_max_position_embeddings", 8192))),
-        ])
-        print(
-            f"[RoPE] Llama-3 smoothstep scaling: factor={rs_src.get('factor')} "
-            f"low={rs_src.get('low_freq_factor')} high={rs_src.get('high_freq_factor')} "
-            f"orig_ctx={rs_src.get('original_max_position_embeddings')}",
-            flush=True,
-        )
+        def _opt_float(d, keys, default):
+            for k in keys:
+                val = d.get(k)
+                if val is not None:
+                    return float(val)
+            return float(default)
+
+        def _opt_int(d, keys, default):
+            for k in keys:
+                val = d.get(k)
+                if val is not None:
+                    return int(val)
+            return int(default)
+
+        if rs_type == "llama3":
+            factor = _opt_float(rs_src, ("factor",), 8.0)
+            low_f = _opt_float(rs_src, ("low_freq_factor",), 1.0)
+            high_f = _opt_float(rs_src, ("high_freq_factor",), 4.0)
+            orig_ctx = _opt_int(rs_src, ("original_max_position_embeddings",), 8192)
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "llama3"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_f32(f"{arch}.rope.scaling.low_freq_factor", low_f),
+                kv_f32(f"{arch}.rope.scaling.high_freq_factor", high_f),
+                kv_u32(f"{arch}.rope.scaling.original_context_length", orig_ctx),
+            ])
+            print(
+                f"[RoPE] Llama-3 smoothstep scaling: factor={factor} "
+                f"low={low_f} high={high_f} orig_ctx={orig_ctx}",
+                flush=True,
+            )
+        elif rs_type == "yarn":
+            def _yarn_get_mscale(scale: float, mscale: float = 1.0) -> float:
+                if scale <= 1.0:
+                    return 1.0
+                return 0.1 * mscale * math.log(scale) + 1.0
+
+            orig_ctx = _opt_int(rs_src, ("original_max_position_embeddings",), ctx_len)
+            raw_factor = rs_src.get("factor")
+            if raw_factor is not None:
+                factor = float(raw_factor)
+            elif orig_ctx > 0 and ctx_len > orig_ctx:
+                factor = float(ctx_len) / float(orig_ctx)
+            else:
+                factor = 1.0
+            beta_fast = _opt_float(rs_src, ("beta_fast", "yarn_beta_fast"), 32.0)
+            beta_slow = _opt_float(rs_src, ("beta_slow", "yarn_beta_slow"), 1.0)
+
+            # Follow HuggingFace Transformers `_compute_yarn_parameters` exact precedence:
+            # 1) Explicit `attention_factor` / `attn_factor` takes priority;
+            # 2) Otherwise if BOTH `mscale` and `mscale_all_dim` are truthy, compute their ratio;
+            # 3) Otherwise use default `_yarn_get_mscale(factor, 1.0)`.
+            # Serialize final multiplier in `attn_factor` with `yarn_log_multiplier=0.0` so loader never double-applies log scaling.
+            explicit_af = rs_src.get("attention_factor")
+            if explicit_af is None:
+                explicit_af = rs_src.get("attn_factor")
+            if explicit_af is not None:
+                eff_attn_factor = float(explicit_af)
+            else:
+                mscale_val = rs_src.get("mscale")
+                mscale_all_dim = rs_src.get("mscale_all_dim")
+                if mscale_val and mscale_all_dim:
+                    eff_attn_factor = _yarn_get_mscale(factor, float(mscale_val)) / _yarn_get_mscale(
+                        factor, float(mscale_all_dim)
+                    )
+                else:
+                    eff_attn_factor = _yarn_get_mscale(factor, 1.0)
+
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "yarn"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_u32(f"{arch}.rope.scaling.original_context_length", orig_ctx),
+                kv_f32(f"{arch}.rope.scaling.yarn_beta_fast", beta_fast),
+                kv_f32(f"{arch}.rope.scaling.yarn_beta_slow", beta_slow),
+                kv_f32(f"{arch}.rope.scaling.attn_factor", eff_attn_factor),
+                kv_f32(f"{arch}.rope.scaling.yarn_log_multiplier", 0.0),
+            ])
+            print(
+                f"[RoPE] YaRN scaling: factor={factor} orig_ctx={orig_ctx} "
+                f"beta_fast={beta_fast} beta_slow={beta_slow} attn_factor={eff_attn_factor:.5f}",
+                flush=True,
+            )
+        elif rs_type == "linear":
+            factor = _opt_float(rs_src, ("factor",), 1.0)
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "linear"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_f32(f"{arch}.rope.scale_linear", factor),
+            ])
+            print(f"[RoPE] Linear scaling: factor={factor}", flush=True)
 
     return kvs, layer_types
 
 
-def read_1d_norm_f32(tensors: dict, hf_name: str):
-    import numpy as np
-    spath, d0, d1, dtype, _ = tensors[hf_name]
-    with open(spath, "rb") as f:
-        f.seek(d0)
-        raw = f.read(d1 - d0)
-    if dtype == "BF16":
-        return (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).copy()
-    if dtype == "F16":
-        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).copy()
-    if dtype == "F32":
-        return np.frombuffer(raw, dtype=np.float32).copy()
-    raise ValueError(f"Unsupported norm dtype {dtype} on {hf_name}")
+def run_reader_gpu_pipeline(jobs, devices, process_job, max_queue_size=12, out_buf_bytes=0):
+    """Shared bounded-queue reader -> multi-GPU worker pipeline with deadlock-free abort on any exception."""
+    ready_q = queue.Queue(maxsize=max_queue_size)
+    abort_event = threading.Event()
+    err_lock = threading.Lock()
+    first_error = [None]
+
+    def record_error(ex: BaseException):
+        with err_lock:
+            if first_error[0] is None:
+                first_error[0] = ex
+        abort_event.set()
+
+    def put_or_abort(val) -> bool:
+        while not abort_event.is_set():
+            try:
+                ready_q.put(val, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def get_or_abort():
+        while not abort_event.is_set():
+            try:
+                return True, ready_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        return False, None
+
+    def reader_worker():
+        local_files = {}
+        local_pos = {}
+        try:
+            for item in jobs:
+                if abort_event.is_set():
+                    break
+                spath_s, src_off, in_b, dst_off, idx, p, nb = item
+                f = local_files.get(spath_s)
+                if f is None:
+                    f = open(spath_s, "rb", buffering=32 * 1024 * 1024)
+                    local_files[spath_s] = f
+                    local_pos[spath_s] = 0
+                if local_pos[spath_s] != src_off:
+                    f.seek(src_off)
+                    local_pos[spath_s] = src_off
+                buf = bytearray(in_b)
+                mv = memoryview(buf)
+                got = 0
+                while got < in_b:
+                    n = f.readinto(mv[got:])
+                    if not n:
+                        raise IOError(f"Short read on {p['hf_name']} at {src_off + got}")
+                    got += n
+                local_pos[spath_s] += in_b
+                if not put_or_abort((item, buf)):
+                    break
+        except BaseException as ex:
+            record_error(ex)
+        finally:
+            for f in local_files.values():
+                f.close()
+            for _ in devices:
+                if not put_or_abort(None):
+                    break
+
+    def gpu_worker(gpu_id: int):
+        try:
+            worker_state = {"out_buf_cache": bytearray(out_buf_bytes) if out_buf_bytes > 0 else bytearray()}
+            while True:
+                ok, entry = get_or_abort()
+                if not ok or entry is None:
+                    break
+                if abort_event.is_set():
+                    break
+                item, buf = entry
+                process_job(gpu_id, item, buf, worker_state)
+        except BaseException as ex:
+            record_error(ex)
+
+    rth = threading.Thread(target=reader_worker, daemon=True)
+    gths = [threading.Thread(target=gpu_worker, args=(gid,), daemon=True) for gid in devices]
+    rth.start()
+    for t in gths:
+        t.start()
+    rth.join()
+    for t in gths:
+        t.join()
+
+    if first_error[0] is not None:
+        raise first_error[0]
 
 
-def prepare_rmsnorm_fold(tensors: dict, plan: list[dict], arch: str, centered_layer_norm: bool) -> int:
-    """Constant-RMS Norm Absorption for Llama/Qwen/Mistral pre-norm layers.
-
-    Absorbs `w_norm[j] / alpha` into downstream projection columns (`Q/K/V/Gate` or `Gate/Up`) and
-    replaces `w_norm` with constant `alpha = rms(w_norm)`. Mathematically equivalent prior to
-    quantization (within FP32 rounding), eliminating extreme RMSNorm-compensated channel outliers
-    (e.g. Llama-3.3-70B L0 +-92.0 weights paired with ~0.0001 layernorm -> +24..+37 dB SQNR recovery).
-    """
-    if centered_layer_norm or arch not in ("llama", "mistral", "qwen2", "qwen3", "phi3", "exaone"):
-        return 0
-    try:
-        import numpy as np
-    except ImportError:
-        print("[RMSNorm Fold] Warning: numpy unavailable; skipping pre-norm absorption.", flush=True)
-        return 0
-    by_gguf = {p["gguf_name"]: p for p in plan}
-    folded = 0
-    max_ratio_seen = 1.0
-    for p in plan:
-        gn = p["gguf_name"]
-        if not (gn.startswith("blk.") and (gn.endswith(".attn_norm.weight") or gn.endswith(".ffn_norm.weight"))):
-            continue
-        if p.get("kind") not in ("file", "norm"):
-            continue
-        parts = gn.split(".")
-        l_idx = parts[1]
-        is_attn = gn.endswith(".attn_norm.weight")
-        consumers = (
-            [f"blk.{l_idx}.attn_q.weight", f"blk.{l_idx}.attn_k.weight", f"blk.{l_idx}.attn_v.weight", f"blk.{l_idx}.attn_gate.weight"]
-            if is_attn else
-            [f"blk.{l_idx}.ffn_gate.weight", f"blk.{l_idx}.ffn_up.weight"]
-        )
-        present = [by_gguf[c] for c in consumers if c in by_gguf]
-        if not present or any(c.get("src_is_nvfp4", False) or c.get("dst_type") == GGML_F32 for c in present):
-            continue
-        w_f32 = read_1d_norm_f32(tensors, p["hf_name"])
-        alpha = float(np.sqrt(np.mean(w_f32.astype(np.float64) ** 2)))
-        if not (alpha > 1e-8 and np.isfinite(alpha)):
-            continue
-        ratio = float(np.max(np.abs(w_f32))) / alpha
-        if arch != "llama" and ratio <= 2.0:
-            continue
-        ncols = int(w_f32.shape[0])
-        if any(int(c["gguf_shape"][0]) != ncols for c in present):
-            continue
-        max_ratio_seen = max(max_ratio_seen, ratio)
-        col_scale = (w_f32 / alpha).astype(np.float32)
-        p["kind"] = "synth"
-        p["raw_bytes"] = np.full(ncols, alpha, dtype=np.float32).tobytes()
-        for c in present:
-            c["fold_col_scale"] = col_scale
-        folded += 1
-    if folded > 0:
-        print(
-            f"[RMSNorm Fold] Absorbed {folded} pre-norm vectors into Q/K/V & Gate/Up "
-            f"(constant-RMS alpha preserved; peak |w|/rms={max_ratio_seen:.2f}x -> 1.00x)",
-            flush=True,
-        )
-    return folded
-
-
-def apply_col_scale_chunk_f32(buf: bytearray, dt: str, ncols: int, fold_scale):
-    import numpy as np
-    if dt == "BF16":
-        arr = (np.frombuffer(buf, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(-1, ncols)
-    elif dt == "F16":
-        arr = np.frombuffer(buf, dtype=np.float16).astype(np.float32).reshape(-1, ncols)
-    elif dt == "F32":
-        arr = np.frombuffer(buf, dtype=np.float32).copy().reshape(-1, ncols)
+def resolve_fitq_ffn_tiers(local_arg: str | None, global_arg: str | None, has_local_layers: bool) -> tuple[str, str]:
+    """Resolves (local_ffn, global_ffn) tiers: global-only models inherit explicit `--ffn-type` when `--global-ffn-type` is omitted."""
+    eff_local = local_arg if local_arg is not None else "FITQ_T3"
+    if global_arg is not None:
+        eff_global = global_arg
+    elif not has_local_layers and local_arg is not None:
+        eff_global = local_arg
     else:
-        raise ValueError(f"Unsupported weight dtype {dt}")
-    arr *= fold_scale[None, :]
-    return np.ascontiguousarray(arr, dtype=np.float32)
+        eff_global = "FITQ_T4"
+    return eff_local, eff_global
 
 
 def main():
@@ -707,21 +652,14 @@ def main():
     ap.add_argument("out_gguf", help="Output FITQ-128 GGUF path (place on D: or M:, NOT C:!)")
     ap.add_argument("--dll", "--lib", dest="dll", default="", help="Path to fitq_encoder.dll / libfitq_encoder.so")
     ap.add_argument("--attn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
-                    help="Common FFN tier for both local and global layers (overridden by --local-ffn-type / --global-ffn-type)")
-    ap.add_argument("--local-ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
-                    help="Local/sliding-window FFN tier (defaults to --ffn-type or FITQ_T3)")
-    ap.add_argument("--global-ffn-type", default="", choices=[""] + list(FITQ_TYPES.keys()),
-                    help="Global/full-attention FFN tier (defaults to --ffn-type or FITQ_T4)")
+    ap.add_argument("--local-ffn-type", "--ffn-type", dest="local_ffn_type", default=None, choices=list(FITQ_TYPES.keys()))
+    ap.add_argument("--global-ffn-type", default=None, choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--head-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate FITQ tier for token_embd (defaults to --head-type)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
     ap.add_argument("--devices", default="", help="Comma-separated GPU IDs for parallel encoding (e.g. 0,1,2)")
     ap.add_argument("--device", type=int, default=0)
     args = ap.parse_args()
-
-    local_ffn_type = args.local_ffn_type or args.ffn_type or "FITQ_T3"
-    global_ffn_type = args.global_ffn_type or args.ffn_type or "FITQ_T4"
 
     devices = [int(x.strip()) for x in args.devices.split(",") if x.strip()] if args.devices.strip() else [args.device]
     if not devices:
@@ -831,28 +769,25 @@ def main():
             add_tensor(head_hf, "output.weight", args.head_type)
 
     qk_scale = float(tcfg.get("qk_scale_factor", 3.87))
+    layer_is_global = []
     for l in range(n_layer):
         lp = f"{prefix}layers.{l}."
         has_v = (lp + "self_attn.v_proj.weight") in tensors
-        is_global = (not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types)
-        ffn_tier = global_ffn_type if is_global else local_ffn_type
+        layer_is_global.append((not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types))
+    has_local_layers = any(not g for g in layer_is_global)
+    eff_local_ffn, eff_global_ffn = resolve_fitq_ffn_tiers(args.local_ffn_type, args.global_ffn_type, has_local_layers)
 
-        def req_tensor(hf_name: str, gguf_name: str, tier: str | None, centered_norm: bool = False):
-            if not add_tensor(hf_name, gguf_name, tier, centered_norm=centered_norm):
-                raise KeyError(
-                    f"Missing required tensor '{hf_name}' for layer {l} (arch={arch}); "
-                    "checkpoint layout is incompatible with VoltaXceed-Dense."
-                )
+    for l in range(n_layer):
+        lp = f"{prefix}layers.{l}."
+        is_global = layer_is_global[l]
+        ffn_tier = eff_global_ffn if is_global else eff_local_ffn
 
-        req_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
-        req_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
-        req_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
-        if has_v:
-            add_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
-        elif arch != "gemma4":
-            raise KeyError(f"Missing required tensor '{lp}self_attn.v_proj.weight' for layer {l} (arch={arch})")
+        add_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
+        add_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
+        add_tensor(lp + "self_attn.k_proj.weight", f"blk.{l}.attn_k.weight", args.attn_type)
+        add_tensor(lp + "self_attn.v_proj.weight", f"blk.{l}.attn_v.weight", args.attn_type)
         add_tensor(lp + "self_attn.gate_proj.weight", f"blk.{l}.attn_gate.weight", args.attn_type)
-        req_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
+        add_tensor(lp + "self_attn.o_proj.weight", f"blk.{l}.attn_output.weight", args.attn_type)
         add_tensor(lp + "self_attn.q_proj.bias", f"blk.{l}.attn_q.bias", None)
         add_tensor(lp + "self_attn.k_proj.bias", f"blk.{l}.attn_k.bias", None)
         add_tensor(lp + "self_attn.v_proj.bias", f"blk.{l}.attn_v.bias", None)
@@ -863,17 +798,15 @@ def main():
 
         if (lp + "pre_feedforward_layernorm.weight") in tensors:
             add_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.post_attention_norm.weight", None, centered_norm=centered_layer_norm)
-            req_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            add_tensor(lp + "pre_feedforward_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
         else:
-            req_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
+            add_tensor(lp + "post_attention_layernorm.weight", f"blk.{l}.ffn_norm.weight", None, centered_norm=centered_layer_norm)
 
         add_tensor(lp + "post_feedforward_layernorm.weight", f"blk.{l}.post_ffw_norm.weight", None, centered_norm=centered_layer_norm)
         add_tensor(lp + "layer_scalar", f"blk.{l}.layer_output_scale.weight", None)
-        req_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
-        req_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
-        req_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
-
-    prepare_rmsnorm_fold(tensors, plan, arch, centered_layer_norm)
+        add_tensor(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", ffn_tier)
+        add_tensor(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", ffn_tier)
+        add_tensor(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", ffn_tier)
 
     cur_off = 0
     for p in plan:
@@ -884,7 +817,7 @@ def main():
     total_est_gib = cur_off / (1024 ** 3)
     print(
         f"[Plan] arch={arch} | {len(plan)} tensors -> {out_path} (~{total_est_gib:.2f} GiB, "
-        f"Attn={args.attn_type}, LocalFFN={local_ffn_type}, GlobalFFN={global_ffn_type}, "
+        f"Attn={args.attn_type}, LocalFFN={eff_local_ffn}, GlobalFFN={eff_global_ffn}, "
         f"Head={args.head_type}, Embd={embd_tier}, GPUs={devices})",
         flush=True,
     )
@@ -940,13 +873,11 @@ def main():
                     dt = p["dtype"]
                     _, blk_bytes = FITQ_TYPES[p["dst_type_name"]]
                     total_blocks = p["n_elems"] // 128
-                    row_blocks = max(1, int(p["gguf_shape"][0]) // 128)
-                    chunk_cap = max(row_blocks, (MAX_BLOCKS_PER_CALL // row_blocks) * row_blocks)
                     elem_bytes = 2 if dt in ("BF16", "F16") else 4
                     done_blocks = 0
                     n_chunks = 0
                     while done_blocks < total_blocks:
-                        nb = min(chunk_cap, total_blocks - done_blocks)
+                        nb = min(MAX_BLOCKS_PER_CALL, total_blocks - done_blocks)
                         in_b = nb * 128 * elem_bytes
                         src_off = p["d0"] + done_blocks * 128 * elem_bytes
                         dst_off = base_dst + done_blocks * blk_bytes
@@ -963,9 +894,13 @@ def main():
                 flush=True,
             )
 
-            def encode_fitq_chunk(gpu_id: int, item, buf: bytearray, out_buf_cache: bytearray,
-                                  fd_w: int, wlock: threading.Lock, out_f):
-                _, _, _, dst_off, _, p, nb = item
+            progress_lock = threading.Lock()
+            state = {"done_src_bytes": 0, "done_tensors": done_init, "sqnr_sum": 0.0, "sqnr_cnt": 0}
+
+            def process_fitq_job(gpu_id: int, item, buf, worker_state):
+                spath_s, src_off, in_b, dst_off, idx, p, nb = item
+                sqnr_val = None
+
                 if p["dst_type"] == GGML_F32:
                     dt = p["dtype"]
                     if dt == "BF16":
@@ -978,55 +913,77 @@ def main():
                         raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
                     if p["centered_norm"]:
                         f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
-                    pwrite_all(fd_w, f32_bytes, dst_off, wlock, out_f)
-                    return None, out_buf_cache
-
-                dt = p["dtype"]
-                _, blk_bytes = FITQ_TYPES[p["dst_type_name"]]
-                out_len = nb * blk_bytes
-                if len(out_buf_cache) < out_len:
-                    out_buf_cache = bytearray(out_len)
-                last_sqnr = ctypes.c_double(0.0)
-                in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-                out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
-                fold_scale = p.get("fold_col_scale")
-                if fold_scale is not None:
-                    f32_arr = apply_col_scale_chunk_f32(buf, dt, int(p["gguf_shape"][0]), fold_scale)
-                    rc = enc_lib.fitq128_encode_f32(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(f32_arr.ctypes.data),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "BF16":
-                    rc = enc_lib.fitq128_encode_bf16(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "F32":
-                    rc = enc_lib.fitq128_encode_f32(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
-                elif dt == "F16":
-                    f32_b = bytearray(fp16_bytes_to_f32_bytes(buf, nb * 128))
-                    f32_ptr = ctypes.addressof(ctypes.c_char.from_buffer(f32_b))
-                    rc = enc_lib.fitq128_encode_f32(
-                        gpu_id, p["dst_type"], ctypes.c_void_p(f32_ptr),
-                        ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                    )
+                    pwrite_all(fd, f32_bytes, dst_off, write_lock, out)
                 else:
-                    raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
-                if rc != 0:
-                    raise RuntimeError(f"fitq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
-                pwrite_all(fd_w, memoryview(out_buf_cache)[:out_len], dst_off, wlock, out_f)
-                return last_sqnr.value, out_buf_cache
+                    dt = p["dtype"]
+                    _, blk_bytes = FITQ_TYPES[p["dst_type_name"]]
+                    out_len = nb * blk_bytes
+                    out_buf_cache = worker_state["out_buf_cache"]
+                    if len(out_buf_cache) < out_len:
+                        out_buf_cache = bytearray(out_len)
+                        worker_state["out_buf_cache"] = out_buf_cache
+                    last_sqnr = ctypes.c_double(0.0)
+                    in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                    out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
+                    if dt == "BF16":
+                        rc = enc_lib.fitq128_encode_bf16(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F32":
+                        rc = enc_lib.fitq128_encode_f32(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F16":
+                        f32_b = bytearray(fp16_bytes_to_f32_bytes(buf, nb * 128))
+                        f32_ptr = ctypes.addressof(ctypes.c_char.from_buffer(f32_b))
+                        rc = enc_lib.fitq128_encode_f32(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(f32_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    else:
+                        raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
+                    if rc != 0:
+                        raise RuntimeError(f"fitq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
+                    pwrite_all(fd, memoryview(out_buf_cache)[:out_len], dst_off, write_lock, out)
+                    sqnr_val = last_sqnr.value
 
-            state = run_parallel_encode_pipeline(
-                jobs, devices, plan, done_init, tensor_rem_chunks, total_src_bytes,
-                fd, write_lock, out, t_start, encode_fitq_chunk, log_every=25,
+                with progress_lock:
+                    state["done_src_bytes"] += in_b
+                    if sqnr_val is not None:
+                        state["sqnr_sum"] += sqnr_val
+                        state["sqnr_cnt"] += 1
+                    tensor_rem_chunks[idx] -= 1
+                    if tensor_rem_chunks[idx] == 0:
+                        state["done_tensors"] += 1
+                        dt_n = state["done_tensors"]
+                        if sqnr_val is not None and (
+                            dt_n % 25 == 0
+                            or p["gguf_name"] in ("token_embd.weight", "output.weight")
+                            or dt_n == len(plan)
+                        ):
+                            el = max(0.001, time.time() - t_start)
+                            pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
+                            mbs = (state["done_src_bytes"] / 1e6) / el
+                            eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
+                            print(
+                                f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
+                                f"-> {p['dst_type_name']:<9s} (SQNR={sqnr_val:5.2f} dB | "
+                                f"{mbs:5.1f} MB/s | ETA={eta:4.0f}s)",
+                                flush=True,
+                            )
+
+            run_reader_gpu_pipeline(
+                jobs,
+                devices,
+                process_fitq_job,
+                max_queue_size=max(12, len(devices) * 3),
+                out_buf_bytes=MAX_BLOCKS_PER_CALL * 82,
             )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
-    except BaseException:
+    except Exception:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()

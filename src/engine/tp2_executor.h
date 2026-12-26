@@ -75,6 +75,11 @@ class DualRankExecutor {
   bool aborted() const { return job_aborted_.load(std::memory_order_acquire); }
 
   template <typename Fn>
+  void run_both(Fn&& fn) {
+    run_all(std::forward<Fn>(fn));
+  }
+
+  template <typename Fn>
   void run_all(Fn&& fn) {
     std::function<void(int)> job = std::forward<Fn>(fn);
     for (int r = 0; r < world_; ++r) err_[r] = nullptr;
@@ -146,11 +151,6 @@ class DualRankExecutor {
     for (int r = 0; r < world_; ++r) {
       if (err_[r]) std::rethrow_exception(err_[r]);
     }
-  }
-
-  template <typename Fn>
-  void run_both(Fn&& fn) {
-    run_all(std::forward<Fn>(fn));
   }
 
   void host_barrier(int rank) {

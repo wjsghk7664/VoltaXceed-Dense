@@ -38,7 +38,7 @@ struct JsonGrammarFrame {
            cand_mask == o.cand_mask;
   }
 };
-static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero padding");
+static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero uninitialized padding");
 
 struct JsonGrammarState {
   std::vector<JsonGrammarFrame> frames;
@@ -110,6 +110,11 @@ class JsonSchemaGrammar {
   // Masks disallowed tokens in `logits[0 .. V-1]` to `-1e38f` and returns the argmax valid token ID.
   int32_t mask_logits(const JsonGrammarState& st, float* logits, int V) const;
 
+  // Cached per-state allowed token bitset (`ceil(vocab_size / 64)` uint64 words, includes `end_tokens` when `can_end`).
+  const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
+  int32_t vocab_size() const { return trie_ ? trie_->vocab_size() : 0; }
+  const std::vector<int32_t>& end_tokens() const { return end_tokens_; }
+
   // Validates a complete UTF-8 JSON string against the compiled schema (`step_bytes` + `can_end`).
   bool validate_complete_json(std::string_view json_text) const;
 
@@ -127,31 +132,31 @@ class JsonSchemaGrammar {
     Number,
     Boolean,
     Null,
-    Any,
-    Enum,
+    Literal,
     Union,
+    Any,
   };
   struct SchemaNode {
     Kind kind = Kind::Any;
     int items_idx = 0;
+    int add_props_schema_idx = 0;
     std::vector<Prop> props;
+    std::vector<std::string> literals;
+    std::vector<int> alts;
     uint64_t required_mask = 0;
     std::vector<uint64_t> required_any_of;  // For object schemas with sibling `anyOf`/`oneOf` required refinements
     bool required_one_of = false;
     bool additional_props = true;
-    int additional_props_schema_idx = 0;
-    std::vector<std::string> enum_literals;
-    std::vector<int> union_branches;
+    bool exclusive_union = false;  // true for `oneOf` (branches must be mutually exclusive), false for `anyOf`
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
-  bool can_node_start_with_byte(int idx, uint8_t b, int depth = 0) const;
+  bool node_accepts_first_byte(int idx, uint8_t b, int depth = 0) const;
   static size_t count_req_any_matched(const SchemaNode& sn, uint64_t seen_mask);
   static bool obj_required_satisfied(const SchemaNode& sn, uint64_t seen_mask);
   static bool can_complete_one_of(const SchemaNode& sn, uint64_t next_seen);
   static uint64_t valid_next_key_mask(const SchemaNode& sn, uint64_t seen_mask);
   static bool has_any_valid_next_key(const SchemaNode& sn, uint64_t seen_mask);
-  const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 
   std::shared_ptr<const VocabByteTrie> trie_;
@@ -159,6 +164,8 @@ class JsonSchemaGrammar {
   std::vector<SchemaNode> nodes_;
   int root_idx_ = 0;
   int any_val_idx_ = 0;
+  int any_arr_idx_ = 0;
+  int any_obj_idx_ = 0;
 
   mutable std::unordered_map<std::string, std::vector<uint64_t>> mask_cache_;
 };
