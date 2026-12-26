@@ -2000,6 +2000,7 @@ struct GgufTpState {
   bool use_nvlink_ll16 = false;
   bool use_cta_torq = false;
   bool use_host_cross_dma = false;
+  bool use_host_bulk_prefill = false;
   bool force_host_torq_m1 = false;
   bool force_pcie_torq_m1 = false;
   bool use_tp4_rsag = false;
@@ -2328,6 +2329,9 @@ struct GgufTpState {
     } else if (transport == TpCommTransport::PcieP2pLl8) {
       use_cta_torq = !kern::tp2::tp_env_flag("VXD_TP_PCIE_LL8");
       force_pcie_torq_m1 = kern::tp2::tp_env_flag("VXD_TP_PCIE_FORCE_TORQ");
+      // Hybrid mode: keep 128-bit PCIe P2P for low-latency decode (`M <= 32`) while offloading
+      // bulk prefill (`M > 32`) to pinned host RAM + AVX2/F16C CPU reduction pool (0 extra VRAM).
+      use_host_bulk_prefill = (world == 2) && kern::tp2::tp_env_flag("VXD_TP_HYBRID_HOST_PREFILL");
     } else {
       // Zero-Fence 128-bit NVLink LL16 (`st/ld.volatile.global.v4.u32`) eliminates MEMBAR.SYS & flag RTT on sm_70!
       if (kern::tp2::tp_env_flag("VXD_TP_NVLINK_CTA_TORQ")) {
@@ -2494,7 +2498,9 @@ struct GgufTpState {
     const int def_host_tile = (max_batch >= 1024) ? 512 : 256;
     const int host_bulk_tile = kern::tp2::tp_env_int("VXD_TP_HOST_BULK_TILE", def_host_tile, 32, kern::tp2::kTp2BulkTileRows);
     const int p2p_bulk_tile = kern::tp2::tp_env_int("VXD_TP_P2P_BULK_TILE", 256, 64, kern::tp2::kTp2BulkTileRows);
-    bulk_tile_rows = std::min(max_batch, (transport == TpCommTransport::HostMailboxLl8) ? host_bulk_tile : p2p_bulk_tile);
+    bulk_tile_rows = std::min(
+        max_batch,
+        (transport == TpCommTransport::HostMailboxLl8 || use_host_bulk_prefill) ? host_bulk_tile : p2p_bulk_tile);
     const size_t bulk_fp32_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/false);
     const size_t bulk_fp16_bytes = tp_bulk_flat_bytes(bulk_tile_rows, spec.n_embd, /*peer_fp16=*/true);
     const size_t bulk_tx_bytes = tp_bulk_tx_alloc_bytes(bulk_tile_rows, spec.n_embd);
@@ -2523,6 +2529,9 @@ struct GgufTpState {
       std::memset(h_ll8_shared, 0, ll8_bytes);
       AXD_TP2_CK(cudaHostAlloc(&h_torq_flag_shared, flag_bytes, host_map_flags));
       std::memset(h_torq_flag_shared, 0, flag_bytes);
+    }
+    if (transport == TpCommTransport::HostMailboxLl8 || use_host_bulk_prefill) {
+      AXD_TP2_CK(cudaSetDevice(rk[0].dev));
       for (int b = 0; b < 2; ++b) {
         AXD_TP2_CK(cudaHostAlloc(&h_bulk_sum_pin[b], std::max(bulk_fp32_bytes, bulk_fp16_bytes) + 64,
                                  cudaHostAllocPortable));
@@ -2922,6 +2931,8 @@ struct GgufTpState {
         AXD_TP2_CK(cudaMalloc(&rs.d_split_meta, static_cast<size_t>(decode_split_S) * split_m_max *
                                                     static_cast<size_t>(rs.max_n_head_local) * 2u * sizeof(float)));
       }
+      // Pre-allocate FlashSpecScratch before any CUDA Graph capture so sm_70/sm_86 Split-KV stays active in graphs.
+      (void)kern::gpu::get_flash_spec_scratch(rs.compute_stream);
       AXD_TP2_CK(cudaMalloc(&rs.d_proj_tmp, mb * spec.n_embd * sizeof(float)));
       rs.gate_up_slab_bytes = 2ull * mb * rs.max_ff_local * sizeof(float);
       AXD_TP2_CK(cudaMalloc(&rs.d_gate_buf, rs.gate_up_slab_bytes));
@@ -3001,7 +3012,7 @@ struct GgufTpState {
           AXD_TP2_CK(cudaMalloc(&rs.d_bulk_rx[b][p], bulk_buf_bytes + 64));
         }
       }
-      if (transport == TpCommTransport::HostMailboxLl8) {
+      if (transport == TpCommTransport::HostMailboxLl8 || use_host_bulk_prefill) {
         for (int b = 0; b < 2; ++b) {
           AXD_TP2_CK(cudaMallocHost(&rs.h_bulk_tx_pin[b], std::max(bulk_fp32_bytes, bulk_fp16_bytes) + 64));
         }
@@ -3097,7 +3108,9 @@ struct GgufTpState {
                 world, dev_list.c_str(), p0.name,
                 tp_transport_label(transport, use_ll_f16, use_cta_torq, use_nvlink_ll16),
                 max_batch, bulk_tile_rows,
-                (transport == TpCommTransport::HostMailboxLl8) ? (use_host_cross_dma ? ",cross-dma" : ",cpu-pool") : "",
+                (transport == TpCommTransport::HostMailboxLl8)
+                    ? (use_host_cross_dma ? ",cross-dma" : ",cpu-pool")
+                    : (use_host_bulk_prefill ? ",hybrid-host-cpu-pool" : ""),
                 num_slots, kv_str, total_global_blocks * kKvPageSize,
                 head_list.c_str(),
                 keep_r0_full_head ? " (rank0 full head for DFlash)" : "",
@@ -3785,7 +3798,7 @@ struct GgufTpState {
       return;
     }
 
-    if (transport == TpCommTransport::HostMailboxLl8) {
+    if (transport == TpCommTransport::HostMailboxLl8 || use_host_bulk_prefill) {
       // TP=4 Multi-Core (`HostBulkReducePool`) Full-Duplex 3-Stage Pipelined Host Bulk Prefill:
       //   - 3x LESS H2D PCIe traffic than cross-DMA on TP=4 (`1x D2H + 1x H2D` broadcast)!
       //   - 8-16 EPYC CCD cores run AVX2-F16C canonical sum 100% hidden behind Full-Duplex D2H/H2D!
@@ -5402,6 +5415,9 @@ class GgufTpEngineBackend final : public EngineBackend {
   }
 
   SharedHeadView shared_output_head_rank(int rank) const override {
+    if (rank == 0 && st_->rk[0].head_alloc_rows == st_->spec.n_vocab) {
+      return shared_output_head();
+    }
     return shared_output_head_shard(rank, nullptr);
   }
 
