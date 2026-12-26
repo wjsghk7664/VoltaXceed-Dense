@@ -1,13 +1,58 @@
-# Auto-generated from CUDAXceed v1.0.0 SSOT via scripts/export_fork.py (voltaxceed-dense)
+# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (voltaxceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(VoltaXceedDense VERSION 1.0.0 LANGUAGES CXX)
+project(VoltaXceedDense VERSION 1.0.1 LANGUAGES CXX)
+include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Resolve real git SHA (overridable via -DVX_GIT_SHA=<sha> for release builds).
+if(EXISTS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  file(READ "${CMAKE_SOURCE_DIR}/.git/HEAD" _XCEED_GIT_HEAD_RAW)
+  string(STRIP "${_XCEED_GIT_HEAD_RAW}" _XCEED_GIT_HEAD_STR)
+  if(_XCEED_GIT_HEAD_STR MATCHES "^ref: (.+)$")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+    endif()
+  endif()
+endif()
+if(NOT VX_GIT_SHA OR VX_GIT_SHA STREQUAL "unknown")
+  execute_process(
+    COMMAND git describe --always --dirty --abbrev=12
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE VX_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+endif()
+if(NOT VX_GIT_SHA)
+  set(VX_GIT_SHA "unknown")
+endif()
+
+# Host compiler lower-bound checks (C++20 <format>).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+    message(FATAL_ERROR "VoltaXceed-Dense needs GCC >= 13 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+  endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+    message(FATAL_ERROR "VoltaXceed-Dense needs Clang >= 17 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+  endif()
+elseif(MSVC)
+  if(MSVC_VERSION LESS 1930)
+    message(FATAL_ERROR "VoltaXceed-Dense needs MSVC >= 1930 (Visual Studio 2022+) for C++20 <format> (found ${MSVC_VERSION})")
+  endif()
+else()
+  message(FATAL_ERROR "VoltaXceed-Dense supports GCC, Clang and MSVC only (found ${CMAKE_CXX_COMPILER_ID})")
+endif()
+
 # Accept unified VX_* / CX_* aliases as defaults without letting stale cached aliases
-# silently override an explicit -DVXD_CUDA / -DVXD_WERROR / -DVXD_PTXAS_AUDIT.
+# silently override an explicit -DVXD_CUDA / -DVXD_WERROR / -DVXD_PTXAS_AUDIT / -DVXD_NATIVE_ARCH.
 set(_XCEED_DEFAULT_CUDA ON)
 if(DEFINED VX_CUDA)
   set(_XCEED_DEFAULT_CUDA "${VX_CUDA}")
@@ -26,10 +71,27 @@ if(DEFINED VX_PTXAS_AUDIT)
 elseif(DEFINED CX_PTXAS_AUDIT)
   set(_XCEED_DEFAULT_PTXAS_AUDIT "${CX_PTXAS_AUDIT}")
 endif()
+set(_XCEED_DEFAULT_NATIVE_ARCH OFF)
+if(DEFINED VX_NATIVE_ARCH)
+  set(_XCEED_DEFAULT_NATIVE_ARCH "${VX_NATIVE_ARCH}")
+elseif(DEFINED CX_NATIVE_ARCH)
+  set(_XCEED_DEFAULT_NATIVE_ARCH "${CX_NATIVE_ARCH}")
+endif()
+set(_XCEED_DEFAULT_ALLOW_UNSUP OFF)
+if(DEFINED VX_ALLOW_UNSUPPORTED_COMPILER)
+  set(_XCEED_DEFAULT_ALLOW_UNSUP "${VX_ALLOW_UNSUPPORTED_COMPILER}")
+endif()
 
 option(VXD_CUDA "Enable CUDA GPU execution (Volta sm_70 (V100 / TITAN V) Universal Dense/VLM Engine)" "${_XCEED_DEFAULT_CUDA}")
 option(VXD_WERROR "Treat compiler warnings as errors" "${_XCEED_DEFAULT_WERROR}")
 option(VXD_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" "${_XCEED_DEFAULT_PTXAS_AUDIT}")
+option(VXD_NATIVE_ARCH "Compile CUDA kernels only for the locally detected GPU (fast developer build)" "${_XCEED_DEFAULT_NATIVE_ARCH}")
+option(VXD_ALLOW_UNSUPPORTED_COMPILER "Downgrade CUDA host compiler ceiling checks to warnings" "${_XCEED_DEFAULT_ALLOW_UNSUP}")
+if(VXD_ALLOW_UNSUPPORTED_COMPILER)
+  set(_XCEED_COMP_CHECK_LEVEL WARNING)
+else()
+  set(_XCEED_COMP_CHECK_LEVEL FATAL_ERROR)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -78,26 +140,71 @@ else()
 endif()
 
 if(VXD_CUDA)
+  if(WIN32 AND NOT DEFINED CUDAToolkit_ROOT AND "$ENV{CUDA_PATH}" STREQUAL "")
+    set(_XCEED_WIN_PF "$ENV{ProgramFiles}")
+    if(NOT _XCEED_WIN_PF)
+      set(_XCEED_WIN_PF "C:/Program Files")
+    endif()
+    foreach(_cuda_cand "v12.9" "v12.8")
+      if(EXISTS "${_XCEED_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/${_cuda_cand}/bin/nvcc.exe")
+        set(CUDAToolkit_ROOT "${_XCEED_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/${_cuda_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
   find_package(CUDAToolkit REQUIRED)
+  set(_XCEED_NATIVE_SM "70-real")
+  if(VXD_NATIVE_ARCH)
+    execute_process(
+      COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+      RESULT_VARIABLE _xceed_nvsmi_rc
+      OUTPUT_VARIABLE _xceed_nvsmi_out
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_xceed_nvsmi_rc EQUAL 0 AND _xceed_nvsmi_out MATCHES "([0-9]+)\.([0-9]+)")
+      set(_xceed_cc "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
+      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
+        set(_XCEED_NATIVE_SM "${_xceed_cc}a-real")
+      else()
+        set(_XCEED_NATIVE_SM "${_xceed_cc}-real")
+      endif()
+      message(STATUS "VoltaXceed-Dense: VXD_NATIVE_ARCH=ON detected local GPU -> ${_XCEED_NATIVE_SM}")
+    else()
+      message(WARNING "VoltaXceed-Dense: VXD_NATIVE_ARCH=ON could not query nvidia-smi; falling back to 70-real")
+    endif()
+  endif()
   if(NOT DEFINED VXD_CUDA_ARCH)
-    if(DEFINED VX_CUDA_ARCH)
+    if(VXD_NATIVE_ARCH)
+      set(VXD_CUDA_ARCH "${_XCEED_NATIVE_SM}")
+    elseif(DEFINED VX_CUDA_ARCH)
       set(VXD_CUDA_ARCH "${VX_CUDA_ARCH}")
     elseif(DEFINED CX_CUDA_ARCH)
       set(VXD_CUDA_ARCH "${CX_CUDA_ARCH}")
     elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "" AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "52")
       set(VXD_CUDA_ARCH "${CMAKE_CUDA_ARCHITECTURES}")
-    elseif(CUDAToolkit_VERSION VERSION_LESS "13.0")
-      set(VXD_CUDA_ARCH "70-real")
     else()
-      message(STATUS "VoltaXceed-Dense: CUDA ${CUDAToolkit_VERSION} >= 13.0 dropped sm_70; building sm_75/sm_80/sm_86 fatbin (use CUDA 12.x on V100 for native sm_70 SASS).")
-      set(VXD_CUDA_ARCH "75-real;80-real;86-real")
+      set(VXD_CUDA_ARCH "70-real")
     endif()
+  endif()
+  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+    foreach(_v_arch IN LISTS VXD_CUDA_ARCH)
+      if(_v_arch MATCHES "^(61|70)(a)?(-(real|virtual))?$")
+        message(FATAL_ERROR
+          "CUDA ${CUDAToolkit_VERSION} does not support sm_${CMAKE_MATCH_1} offline compilation "
+          "(requested in VXD_CUDA_ARCH='${VXD_CUDA_ARCH}'). "
+          "Pascal/Volta (sm_61/sm_70) require CUDA 12.8-12.9; CUDA 13.x+ supports Turing (sm_75) and newer.")
+      endif()
+    endforeach()
   endif()
   if(VXD_CUDA_ARCH MATCHES "(^|;)[0-9]+a(-|;|$)" AND CMAKE_VERSION VERSION_LESS "3.26")
     message(FATAL_ERROR "VoltaXceed-Dense: CUDA architecture 'a' targets (${VXD_CUDA_ARCH}) require CMake >= 3.26 (found ${CMAKE_VERSION}).")
   endif()
   set(CMAKE_CUDA_ARCHITECTURES "${VXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  if(UNIX AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "" AND CMAKE_CXX_COMPILER)
+    set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler" FORCE)
+  endif()
   if(MSVC)
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
       set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
@@ -108,11 +215,41 @@ if(VXD_CUDA)
     )
   endif()
   enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
+    message(FATAL_ERROR "VoltaXceed-Dense requires CUDA >= 12.8 (found nvcc ${CMAKE_CUDA_COMPILER_VERSION})")
+  endif()
+  set(_XCEED_CUDA12_HINT "Pass -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 (Linux) or -T v143 (VS 2022)")
+  set(_XCEED_CUDA13_HINT "Pass -DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=g++-15 (Linux) or -T v143 (VS 2022)")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs GCC 13-14 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs Clang 17-19 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(MSVC AND MSVC_VERSION GREATER 1944)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} needs MSVC of VS 2022 (_MSC_VER 1930-1944, found ${MSVC_VERSION}). ${_XCEED_CUDA12_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    endif()
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.2")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports GCC 13-15 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports Clang 17-20 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    elseif(MSVC AND MSVC_VERSION GREATER 1944)
+      message(${_XCEED_COMP_CHECK_LEVEL} "CUDA ${CMAKE_CUDA_COMPILER_VERSION} supports MSVC of VS 2022 (_MSC_VER 1930-1944, found ${MSVC_VERSION}). ${_XCEED_CUDA13_HINT}, or pass -DVXD_ALLOW_UNSUPPORTED_COMPILER=ON.")
+    endif()
+  endif()
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
     add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads=0;--split-compile=8;-Xptxas=--split-compile=8>")
+  endif()
+  option(VXD_CUDA_FATBIN_COMPRESS "Compress embedded CUDA fatbinaries (--compress-mode=size on CUDA 12.9+, -Xfatbin=-compress-all on older)" ON)
+  if(VXD_CUDA_FATBIN_COMPRESS)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+      string(APPEND CMAKE_CUDA_FLAGS " --compress-mode=size")
+    else()
+      string(APPEND CMAKE_CUDA_FLAGS " -Xfatbin=-compress-all")
+    endif()
   endif()
   if(VXD_PTXAS_AUDIT)
     add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>")
@@ -127,16 +264,30 @@ if(VXD_CUDA)
       endif()
     endif()
   endif()
+  if(CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\.([0-9]+)")
+    set(_XCEED_CUDA_MAJ "${CMAKE_MATCH_1}")
+    set(_XCEED_CUDA_MIN "${CMAKE_MATCH_2}")
+  else()
+    set(_XCEED_CUDA_MAJ "${CUDAToolkit_VERSION_MAJOR}")
+    set(_XCEED_CUDA_MIN "${CUDAToolkit_VERSION_MINOR}")
+  endif()
   list(JOIN VXD_CUDA_ARCH "," _XCEED_ARCH_CSV)
+  add_compile_definitions(
+    VX_CUDA_VERSION_MAJOR=${_XCEED_CUDA_MAJ}
+    VX_CUDA_VERSION_MINOR=${_XCEED_CUDA_MIN}
+    VX_COMPILED_CUDA_ARCHS="${_XCEED_ARCH_CSV}"
+  )
   set_source_files_properties(
     src/probe/probe_cuda.cu
     PROPERTIES COMPILE_DEFINITIONS
-      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"VoltaXceed-Dense\";CX_BRAND_SLUG=\"voltaxceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${_XCEED_ARCH_CSV}\""
+      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_VERSION_STR=\"${PROJECT_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"VoltaXceed-Dense\";CX_BRAND_SLUG=\"voltaxceed-dense\""
   )
   message(STATUS "VoltaXceed-Dense v${PROJECT_VERSION} CUDA ${CUDAToolkit_VERSION} architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+else()
+  add_compile_definitions(VX_COMPILED_CUDA_ARCHS="none")
 endif()
 
-set(_XCEED_BUILD_ID "${PROJECT_VERSION}-voltaxceed-dense")
+set(_XCEED_BUILD_ID "${VX_GIT_SHA}-voltaxceed-dense")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_XCEED_BUILD_ID}\""
@@ -144,12 +295,13 @@ set_source_files_properties(
 set_source_files_properties(
   src/cli/vx_dense_only_main.cpp
   src/cli/axd_main.cpp
+  src/cli/bundle_hub.cpp
   src/plan/dense_planner.cpp
   src/probe/probe_host.cpp
   src/server/protocol_adapters.cpp
   src/server/openai_server.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"VoltaXceed-Dense\";CX_BRAND_SLUG=\"voltaxceed-dense\""
+    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_VERSION_STR=\"${PROJECT_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"VoltaXceed-Dense\";CX_BRAND_SLUG=\"voltaxceed-dense\";CX_DENSE_CLI_NAME=\"vxd\""
 )
 
 add_library(vxdhost STATIC
@@ -241,7 +393,7 @@ add_executable(vxd src/cli/vx_dense_only_main.cpp ${_XCEED_WIN_MANIFEST})
 if(VXD_CUDA)
   target_link_libraries(vxd PRIVATE vxdcuda vxdhost vxdcuda)
   if(UNIX AND DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
-    set_target_properties(vxd PROPERTIES BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+    set_target_properties(vxd PROPERTIES BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}" INSTALL_RPATH "${CUDAToolkit_LIBRARY_DIR}")
   endif()
 else()
   target_link_libraries(vxd PRIVATE vxdhost)
@@ -254,6 +406,21 @@ add_custom_command(TARGET vxd POST_BUILD
     "$<TARGET_FILE_DIR:vxd>/vx${CMAKE_EXECUTABLE_SUFFIX}"
   COMMENT "Creating unified vx compatibility binary alias"
 )
+
+# Standard install layout (`cmake --install <build> --prefix <prefix>`)
+install(TARGETS vxd RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(PROGRAMS "$<TARGET_FILE_DIR:vxd>/vx${CMAKE_EXECUTABLE_SUFFIX}"
+  DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
+if(VXD_CUDA)
+  install(TARGETS fitq_encoder vtq_encoder
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
+install(FILES LICENSE THIRD_PARTY_NOTICES.md
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/voltaxceed-dense" OPTIONAL)
+install(FILES scripts/install.sh scripts/install.ps1
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/voltaxceed-dense/scripts" OPTIONAL)
 
 enable_testing()
 add_executable(vxd-host-tests tests/test_axd_host.cpp ${_XCEED_WIN_MANIFEST})

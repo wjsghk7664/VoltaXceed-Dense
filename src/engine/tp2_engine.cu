@@ -2267,11 +2267,22 @@ struct GgufTpState {
         }
       }
       const int q_local = (ls.n_head / world) * ls.head_dim;
-      if (is_trellis128_type(lw.wo.type) && (q_local % 128) != 0) {
-        vx::fail("Tp2Impl: layer {} q_local={} must be multiple of 128 for VTQ/FITQ Wo sharding (TP={})",
-                 l, q_local, world);
+      const auto ati = vx::ggml_type_info(lw.wo.type);
+      const int wo_be = is_trellis128_type(lw.wo.type)
+                            ? 128
+                            : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(lw.wo.type))
+                                   ? 64
+                                   : (ati ? static_cast<int>(ati->block_elems) : 32));
+      if (wo_be > 0 && (q_local % wo_be) != 0) {
+        vx::fail("Tp2Impl: layer {} q_local={} must be multiple of {} for {} Wo sharding (TP={})",
+                 l, q_local, wo_be, vx::ggml_type_name(lw.wo.type), world);
       }
-      const int ffn_unit = is_trellis128_type(lw.ffn_down.type) ? 128 : 32;
+      const auto fti = vx::ggml_type_info(lw.ffn_down.type);
+      const int ffn_unit = is_trellis128_type(lw.ffn_down.type)
+                               ? 128
+                               : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(lw.ffn_down.type))
+                                      ? 64
+                                      : std::max(32, fti ? static_cast<int>(fti->block_elems) : 32));
       if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
         vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP={}",
                  l, ls.n_ff, world * ffn_unit, ffn_unit, world);
@@ -2662,7 +2673,12 @@ struct GgufTpState {
         }
 
         const uint32_t ft = lw.ffn_gate.type;
-        const int ffn_unit = is_trellis128_type(ft) ? 128 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ft)) ? 64 : 32);
+        const auto fti = vx::ggml_type_info(ft);
+        const int ffn_unit = is_trellis128_type(ft)
+                                 ? 128
+                                 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ft))
+                                        ? 64
+                                        : std::max(32, fti ? static_cast<int>(fti->block_elems) : 32));
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -2773,7 +2789,12 @@ struct GgufTpState {
         rt.gate_scale2 = lw.ffn_gate.scale2;
         rt.up_scale2 = lw.ffn_up.scale2;
         rt.down_scale2 = lw.ffn_down.scale2;
-        const int ffn_unit = is_trellis128_type(rt.ffn_type) ? 128 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) ? 64 : 32);
+        const auto fti = vx::ggml_type_info(rt.ffn_type);
+        const int ffn_unit = is_trellis128_type(rt.ffn_type)
+                                 ? 128
+                                 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type))
+                                        ? 64
+                                        : std::max(32, fti ? static_cast<int>(fti->block_elems) : 32));
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -6414,20 +6435,91 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
   if (world != 2 && world != 4) {
     return reject("TP requires 2 or 4 CUDA devices");
   }
+  for (int i = 0; i < world; ++i) {
+    for (int j = 0; j < i; ++j) {
+      if (cfg.devices[static_cast<size_t>(j)] == cfg.devices[static_cast<size_t>(i)]) {
+        return reject("duplicate CUDA device " + std::to_string(cfg.devices[static_cast<size_t>(i)]));
+      }
+    }
+  }
   if (split_plan.tp_world <= 1) {
     return reject("SplitPlan selected non-TP mode (single-GPU or PipelineParallel)");
   }
   const auto& spec = weights.spec;
-  if (spec.n_layer <= 0 || spec.n_embd <= 0) {
-    return reject("invalid DenseModelSpec");
+  if (spec.n_layer <= 0 || spec.n_embd <= 0 || spec.n_layer > 511 ||
+      static_cast<int>(weights.layers.size()) < spec.n_layer) {
+    return reject("invalid DenseModelSpec or n_layer > 511");
+  }
+  if (split_plan.attn_layers_in_vram < spec.n_layer ||
+      split_plan.host_pinned_dma_bytes > 0 ||
+      split_plan.host_avx2_ram_bytes > 0) {
+    return reject("TP requires 100% Full-VRAM residency per GPU without host DMA/CPU offload");
+  }
+  if (!weights.output_head.ptr() || weights.output_head.nrows < spec.n_vocab ||
+      weights.output_head.ncols != spec.n_embd) {
+    return reject("output_head tensor missing or shape mismatch");
   }
   for (int l = 0; l < spec.n_layer; ++l) {
     const auto& ls = spec.layers[static_cast<size_t>(l)];
-    if ((ls.n_head % world) != 0 || (ls.n_head_kv % world) != 0) {
-      return reject("attention heads not evenly divisible by TP world=" + std::to_string(world));
+    const auto& lw = weights.layers[static_cast<size_t>(l)];
+    if (ls.n_head < world || (ls.n_head % world) != 0) {
+      return reject("layer " + std::to_string(l) + " n_head=" + std::to_string(ls.n_head) +
+                    " not divisible by TP world=" + std::to_string(world));
     }
-    if ((ls.n_ff % (world * 128)) != 0) {
-      return reject("n_ff not evenly divisible by world*128");
+    const int nh_l = ls.n_head / world;
+    const int gqa = (ls.n_head_kv > 0) ? (ls.n_head / ls.n_head_kv) : 0;
+    const bool kv_even = (ls.n_head_kv >= world) && ((ls.n_head_kv % world) == 0);
+    if (ls.n_head_kv < 1 || (ls.n_head % ls.n_head_kv) != 0 ||
+        (!kv_even && (nh_l % gqa) != 0 && (gqa % nh_l) != 0)) {
+      return reject("layer " + std::to_string(l) + " unsupported GQA KV sharding (n_head=" +
+                    std::to_string(ls.n_head) + ", n_head_kv=" + std::to_string(ls.n_head_kv) +
+                    ", TP=" + std::to_string(world) + ")");
+    }
+    if (!ls.has_ffn_gate || !lw.ffn_gate.ptr()) {
+      return reject("layer " + std::to_string(l) + " non-gated FFN (has_ffn_gate=false) is not supported in GGUF TP");
+    }
+    if (!lw.wq.ptr() || !lw.wk.ptr() || (!ls.k_eq_v && !lw.wv.ptr()) || !lw.wo.ptr() ||
+        !lw.ffn_up.ptr() || !lw.ffn_down.ptr()) {
+      return reject("layer " + std::to_string(l) + " missing required attention/FFN projection tensor");
+    }
+    const uint32_t at = lw.wq.type;
+    if (lw.wk.type != at ||
+        (!ls.k_eq_v && lw.wv.type != at) ||
+        (ls.has_attn_gate && lw.wgate.ptr() && lw.wgate.type != at) ||
+        lw.wo.type != at) {
+      return reject("layer " + std::to_string(l) + " has mixed attention quantization types (attn_q=" +
+                    std::string(vx::ggml_type_name(at)) + ", attn_k=" + std::string(vx::ggml_type_name(lw.wk.type)) +
+                    (!ls.k_eq_v ? (", attn_v=" + std::string(vx::ggml_type_name(lw.wv.type))) : "") +
+                    ", attn_output=" + std::string(vx::ggml_type_name(lw.wo.type)) + ")");
+    }
+    const uint32_t ft = lw.ffn_gate.type;
+    if (lw.ffn_up.type != ft || lw.ffn_down.type != ft) {
+      return reject("layer " + std::to_string(l) + " has mixed FFN quantization types (ffn_gate=" +
+                    std::string(vx::ggml_type_name(ft)) + ", ffn_up=" + std::string(vx::ggml_type_name(lw.ffn_up.type)) +
+                    ", ffn_down=" + std::string(vx::ggml_type_name(lw.ffn_down.type)) + ")");
+    }
+    const int q_local = nh_l * ls.head_dim;
+    const auto ati = vx::ggml_type_info(at);
+    const int wo_be = is_trellis128_type(at)
+                          ? 128
+                          : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(at))
+                                 ? 64
+                                 : (ati ? static_cast<int>(ati->block_elems) : 32));
+    if (wo_be > 0 && (q_local % wo_be) != 0) {
+      return reject("layer " + std::to_string(l) + " q_local=" + std::to_string(q_local) +
+                    " not divisible by " + std::to_string(wo_be) + " for " +
+                    std::string(vx::ggml_type_name(at)) + " Wo sharding");
+    }
+    const auto fti = vx::ggml_type_info(ft);
+    const int ffn_unit = is_trellis128_type(ft)
+                             ? 128
+                             : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ft))
+                                    ? 64
+                                    : std::max(32, fti ? static_cast<int>(fti->block_elems) : 32));
+    if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
+      return reject("layer " + std::to_string(l) + " n_ff=" + std::to_string(ls.n_ff) +
+                    " not divisible by " + std::to_string(ffn_unit) + " (min " +
+                    std::to_string(world * ffn_unit) + ")");
     }
   }
   return true;
@@ -6514,14 +6606,16 @@ bool prepare_tp_p2p(std::span<const int> devices, plan::TpLinkMode link_mode, Tp
       }
     }
   }
-  const bool all_nvlink = all_can_access && all_native_atomic && all_same_arch && vx::probe::all_pairs_nvlink(dev_vec);
-  const bool all_pix = all_can_access && !all_nvlink && all_same_arch && all_native_atomic;
+  const bool all_same_arch_atomic = all_native_atomic && all_same_arch;
+  const bool all_nvlink = all_can_access && all_same_arch_atomic && vx::probe::all_pairs_nvlink(dev_vec);
+  const bool all_pix = all_can_access && !all_nvlink && all_same_arch_atomic;
 
   // In Auto mode:
-  //   - All-pairs NVLink (`all_nvlink`) -> probe & activate `NvLinkTorq`!
-  //   - All-pairs same PCIe switch (`all_pix`) or native atomic P2P (`all_native_atomic`) -> probe & activate `PcieP2pLl8`!
-  //   - Cross-root-complex PCIe (`NODE`/`SYS` without native atomics) -> skip BAR1 MMIO and use `HostMailboxLl8` cleanly.
-  const bool allow_p2p_probe = all_can_access && (require_p2p || all_nvlink || all_native_atomic || all_pix);
+  //   - All-pairs same-arch NVLink (`all_nvlink`) -> probe & activate `NvLinkTorq`!
+  //   - All-pairs same-arch native-atomic PCIe switch (`all_pix`) -> probe & activate `PcieP2pLl8`!
+  //   - Heterogeneous (`!all_same_arch`) or cross-root-complex PCIe (`NODE`/`SYS` without native atomics) -> skip BAR1 MMIO and use `HostMailboxLl8` cleanly.
+  const bool allow_p2p_probe =
+      all_can_access && all_same_arch && (require_p2p || all_nvlink || all_same_arch_atomic || all_pix);
 
   bool p2p_active = false;
   if (allow_p2p_probe) {
@@ -6645,8 +6739,8 @@ bool prepare_tp_p2p(std::span<const int> devices, plan::TpLinkMode link_mode, Tp
   }
 
   if (require_p2p && !p2p_active) {
-    vx::fail("TP={}: --tp-link {} requested, but all-pairs CUDA P2P could not be enabled/verified (all_can_access={})",
-             w, (eff == plan::TpLinkMode::PcieP2P) ? "pcie" : "p2p", all_can_access ? 1 : 0);
+    vx::fail("TP={}: --tp-link {} requested, but all-pairs CUDA P2P could not be enabled/verified (all_can_access={}, all_same_arch={})",
+             w, (eff == plan::TpLinkMode::PcieP2P) ? "pcie" : "p2p", all_can_access ? 1 : 0, all_same_arch ? 1 : 0);
   }
   if (p2p_active && out_transport) {
     if (eff == plan::TpLinkMode::PcieP2P) {
