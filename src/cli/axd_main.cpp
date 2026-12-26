@@ -2568,6 +2568,12 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
     axd::vision::VisionEncoderConfig vcfg;
     vcfg.device = lp.device;
+    if (const char* vd = getenv_axd_vxd("AXD_VISION_DEVICE", "VXD_VISION_DEVICE"); vd && vd[0]) {
+      vcfg.device = std::max(0, std::atoi(vd));
+    } else if (rt->target->tp_world() == 2 && lp.devices_list.size() >= 2) {
+      // Balance VRAM in TP=2: rank 0 holds full LM head + DFlash-2, so place VisionEncoder on rank 1.
+      vcfg.device = lp.devices_list[1];
+    }
     vcfg.offload_mode = lp.vision_mode;
     vcfg.explicit_vram_layers = lp.vision_vram_layers;
     vcfg.max_soft_tokens = lp.vision_tokens;
